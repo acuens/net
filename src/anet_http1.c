@@ -118,12 +118,12 @@ int anet_h1_framing(const anet_h1_head *hd, const char *req_method, int *kind, u
     for (i = 0; i < hd->n; i++)
         if (!strcmp(hd->h[i].name, "transfer-encoding")) te = hd->h[i].value, nte++;
     if ((have_cl = anet_content_length(hd->h, hd->n, &cl)) < 0) return have_cl; /* an empty length counts: never TE past it */
+    if (nte && (have_cl || nte > 1 || hd->version == 10)) return ANET_ERR_HTTP; /* smuggling: never both, body or not */
     if (!hd->request) {
         if (is_method(req_method, "HEAD") || hd->status < 200 || hd->status == 204 || hd->status == 304) return ANET_OK;
         if (is_method(req_method, "CONNECT") && hd->status < 300) return ANET_OK;
     }
     if (nte) {
-        if (have_cl || nte > 1 || hd->version == 10) return ANET_ERR_HTTP; /* smuggling: never both */
         if (!anet_ieq(te, "chunked")) return ANET_ERR_HTTP;
         *kind = ANET_BODY_CHUNKED;
         return ANET_OK;

@@ -928,12 +928,13 @@ static void test_h2(void) {
     {
         static const struct {
             const char *method, *status, *cl1, *cl2;
-            size_t data;
+            int data; /* DATA bytes after the HEADERS; -1: END_STREAM on the HEADERS, no DATA */
             int whole;
-        } rs[] = {{"GET", "200", "4", 0, 4, 1},   {"GET", "200", 0, 0, 4, 1},     {"GET", "200", "abc", 0, 4, 0}, {"GET", "200", "", 0, 4, 0},
-                  {"GET", "200", "4", "5", 4, 0}, {"GET", "200", "4", "4", 4, 1}, {"GET", "200", "10", 0, 4, 0},  {"GET", "200", "2", 0, 4, 0},
-                  {"GET", "200", "10", 0, 0, 0},  {"HEAD", "200", "10", 0, 0, 1}, {"GET", "204", "10", 0, 0, 1},  {"GET", "304", "10", 0, 0, 1},
-                  {"HEAD", "200", "x", 0, 0, 0}};
+        } rs[] = {{"GET", "200", "4", 0, 4, 1},    {"GET", "200", 0, 0, 4, 1},      {"GET", "200", "abc", 0, 4, 0},  {"GET", "200", "", 0, 4, 0},
+                  {"GET", "200", "4", "5", 4, 0},  {"GET", "200", "4", "4", 4, 1},  {"GET", "200", "10", 0, 4, 0},   {"GET", "200", "2", 0, 4, 0},
+                  {"GET", "200", "10", 0, -1, 0},  {"HEAD", "200", "10", 0, -1, 1}, {"GET", "204", "10", 0, -1, 1},  {"GET", "304", "10", 0, -1, 1},
+                  {"HEAD", "200", "x", 0, -1, 0},  {"HEAD", "200", "10", 0, 4, 0},  {"GET", "204", 0, 0, 4, 0},      {"GET", "304", "10", 0, 4, 0},
+                  {"HEAD", "200", "10", 0, 0, 1},  {"GET", "204", 0, 0, 0, 1},      {"GET", "304", "4", 0, 0, 1}};
         size_t k, nh;
         for (k = 0; k < sizeof rs / sizeof *rs; k++) { /* a client answered with frames of our making */
             anet_header rh[3];
@@ -950,12 +951,12 @@ static void test_h2(void) {
             rh[nh].name = ":status", rh[nh++].value = rs[k].status;
             if (rs[k].cl1) rh[nh].name = "content-length", rh[nh++].value = rs[k].cl1;
             if (rs[k].cl2) rh[nh].name = "content-length", rh[nh++].value = rs[k].cl2;
-            raw_headers(id, rs[k].data ? 4 : 5, rh, nh);
-            if (rs[k].data) raw_frame(0, 1, id, big, rs[k].data);
+            raw_headers(id, rs[k].data >= 0 ? 4 : 5, rh, nh);
+            if (rs[k].data >= 0) raw_frame(0, 1, id, big, (size_t)rs[k].data);
             rc = anet_h2_recv(c.h, raw.p, raw.n);
             CHECK(rc == ANET_OK && (rs[k].whole ? c.ends == 1 && !c.resets : !c.ends && c.resets == 1 && c.last_code == 1),
-                  "%s answered %s, content-length %s%s%s, %u DATA bytes: %s (rc %d, ends %d, resets %d)", rs[k].method, rs[k].status,
-                  rs[k].cl1 ? rs[k].cl1 : "none", rs[k].cl2 ? " and " : "", rs[k].cl2 ? rs[k].cl2 : "", (unsigned)rs[k].data,
+                  "%s answered %s, content-length %s%s%s, DATA %d: %s (rc %d, ends %d, resets %d)", rs[k].method, rs[k].status,
+                  rs[k].cl1 ? rs[k].cl1 : "none", rs[k].cl2 ? " and " : "", rs[k].cl2 ? rs[k].cl2 : "", rs[k].data,
                   rs[k].whole ? "whole" : "a stream error", rc, c.ends, c.resets);
             anet_h2_free(c.h);
         }
@@ -977,6 +978,28 @@ static void test_h2(void) {
             CHECK(rc == ANET_OK && (qs[k].ok ? !s.resets && s.heads == 1 : s.resets == 1 && anet_h2_active(s.h) == 0), /* taken: delivered, answer queued */
                   "a request with content-length %s and %u DATA bytes: %s (rc %d, resets %d)", qs[k].cl, (unsigned)qs[k].data, qs[k].ok ? "taken" : "refused",
                   rc, s.resets);
+            anet_h2_free(s.h);
+        }
+    }
+    { /* RFC 9110 6.5.1: no content-length in trailers, sent or received */
+        static const anet_header cl_tr[1] = {{"content-length", "0"}}, ok_tr[1] = {{"x-checksum", "ok"}};
+        int k;
+        hp_pair(&c, &s, 0, 0);
+        req_headers(h, "/t");
+        h[0].value = "POST";
+        CHECK(anet_h2_request(c.h, h, 4, 0, &id) == ANET_OK && anet_h2_trailers(c.h, id, cl_tr, 1) == ANET_ERR_ARG &&
+                  anet_h2_trailers(c.h, id, ok_tr, 1) == ANET_OK,
+              "content-length refused in trailers on the way out");
+        hp_free(&c, &s);
+        for (k = 0; k < 2; k++) {
+            raw_start();
+            req_headers(h, "/t");
+            h[0].value = "POST";
+            raw_headers(1, 4, h, 4);
+            raw_headers(1, 5, k ? cl_tr : ok_tr, 1);
+            rc = raw_run(&s);
+            CHECK(rc == ANET_OK && (k ? s.resets == 1 && s.heads == 1 : !s.resets && s.heads == 2), "trailers %s: %s (resets %d, heads %d)",
+                  k ? "with content-length" : "of a checksum", k ? "a stream error" : "taken", s.resets, s.heads);
             anet_h2_free(s.h);
         }
     }
@@ -1138,6 +1161,13 @@ static void test_http1(void) {
     CHECK(framing("HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n", 0, "GET", &kind, &len) == ANET_OK && kind == ANET_BODY_CHUNKED, "chunked");
     CHECK(framing("HTTP/1.1 200 OK\r\n\r\n", 0, "GET", &kind, &len) == ANET_OK && kind == ANET_BODY_CLOSE, "read to the close");
     CHECK(framing("HTTP/1.1 204 No Content\r\nContent-Length: 9\r\n\r\n", 0, "GET", &kind, &len) == ANET_OK && kind == ANET_BODY_NONE, "204");
+    CHECK(framing("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n", 0, "GET", &kind, &len) == ANET_ERR_HTTP &&
+              framing("HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n", 0, "GET", &kind, &len) == ANET_ERR_HTTP &&
+              framing("HTTP/1.1 200 OK\r\nContent-Length: 9\r\nTransfer-Encoding: chunked\r\n\r\n", 0, "HEAD", &kind, &len) == ANET_ERR_HTTP &&
+              framing("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", 0, "HEAD", &kind, &len) == ANET_ERR_HTTP,
+          "CL + TE, TE twice, TE in HTTP/1.0: refused on 204, 304 and HEAD answers too");
+    CHECK(framing("HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n", 0, "GET", &kind, &len) == ANET_OK && kind == ANET_BODY_NONE,
+          "a 204 naming chunked alone: no body");
     CHECK(framing("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n", 0, "HEAD", &kind, &len) == ANET_OK && kind == ANET_BODY_NONE, "HEAD");
     CHECK(framing("GET / HTTP/1.1\r\nHost: a\r\n\r\n", 1, 0, &kind, &len) == ANET_OK && kind == ANET_BODY_NONE, "a request without a body");
     { /* a Content-Length element is never empty; an empty one still counts, so chunked never wins past it */
@@ -2918,19 +2948,142 @@ static int s_ws_net(void) {
     return rc;
 }
 
+/* HTTP/2 requests that fail while their header block (two frames) goes out: the stream is gone, and a
+   session that still opens streams queued whole frames only, so the next request works */
+static int s_h2_send(void) {
+    static char v[20001];
+    hpeer c, s;
+    anet_header h[5];
+    uint32_t id = 0;
+    int rc, rc2;
+    memset(v, 'v', 20000);
+    memset(&c, 0, sizeof c), memset(&s, 0, sizeof s);
+    s.server = 1;
+    if ((rc = anet_h2_new(&c.h, 0, 0, hp_cb, &c)) != 0) return rc;
+    if ((rc = anet_h2_new(&s.h, 1, 0, hp_cb, &s)) != 0) {
+        anet_h2_free(c.h);
+        return rc;
+    }
+    req_headers(h, "/");
+    h[4].name = "x-big", h[4].value = v;
+    rc = anet_h2_request(c.h, h, 5, 1, &id);
+    if (rc && anet_h2_active(c.h)) printf("FAIL a request that failed (%d) left its stream open\n", rc), fails++;
+    if (rc && anet_h2_can_open(c.h)) { /* the failure took nothing out of step: one more request */
+        req_headers(h, "/");
+        rc2 = anet_h2_request(c.h, h, 4, 1, &id);
+        if (rc2 || hp_pump(&c, &s, 1 << 20) < 0 || c.ends != 1 || s.resets || anet_h2_goaway_code(s.h))
+            printf("FAIL the request after a failed one (%d): %d, ends %d\n", rc, rc2, c.ends), fails++;
+    } else if (!rc && (hp_pump(&c, &s, 1 << 20) < 0 || c.ends != 1)) {
+        rc = ANET_ERR_H2;
+    }
+    hp_free(&c, &s);
+    return rc;
+}
+
+/* a raw h2c server that allocates nothing but its sockets: it answers each stream that ends with a bare
+   200, and counts the streams opened while an earlier one was still open on the connection (the requests
+   come one after another, so that is a request left half sent on a connection that was used again) */
+typedef struct h2raw {
+    anet_sock *l;
+    anet_thread *t;
+    int stop, stale;
+} h2raw;
+
+static void h2raw_main(void *arg) {
+    static const uint8_t settings[9] = {0, 0, 0, 4, 0, 0, 0, 0, 0}, ack[9] = {0, 0, 0, 4, 1, 0, 0, 0, 0};
+    static uint8_t b[1 << 16];
+    h2raw *d = (h2raw *)arg;
+    while (!d->stop) {
+        anet_sock *c = 0;
+        uint32_t open[16];
+        size_t n = 0, got, w;
+        int nopen = 0, pre = 0;
+        if (anet_tcp_accept(d->l, &c, 0, 100) != ANET_OK) continue;
+        anet_tcp_write(c, settings, 9, &w, 1000);
+        while (n < sizeof b && anet_tcp_read(c, b + n, sizeof b - n, &got, 3000) == ANET_OK) {
+            size_t off = 0;
+            n += got;
+            if (!pre && n >= 24) off = 24, pre = 1; /* the client preface */
+            while (pre && n - off >= 9) {
+                size_t len = (size_t)b[off] << 16 | (size_t)b[off + 1] << 8 | b[off + 2];
+                int type = b[off + 3], fl = b[off + 4], k;
+                uint32_t id = (uint32_t)(b[off + 5] & 0x7f) << 24 | (uint32_t)b[off + 6] << 16 | (uint32_t)b[off + 7] << 8 | b[off + 8];
+                if (n - off < 9 + len) break;
+                off += 9 + len;
+                if (type == 4 && !(fl & 1)) anet_tcp_write(c, ack, 9, &w, 1000);
+                if (type == 1) { /* HEADERS: a new stream */
+                    if (nopen) d->stale++;
+                    if (nopen < 16) open[nopen++] = id;
+                }
+                if (((type == 0 || type == 1) && (fl & 1)) || type == 3) { /* END_STREAM (answered) or RST_STREAM: no longer open */
+                    uint8_t r[10] = {0, 0, 1, 1, 5, 0, 0, 0, 0, 0x88};
+                    r[5] = (uint8_t)(id >> 24), r[6] = (uint8_t)(id >> 16), r[7] = (uint8_t)(id >> 8), r[8] = (uint8_t)id;
+                    if (type != 3) anet_tcp_write(c, r, 10, &w, 1000);
+                    for (k = 0; k < nopen; k++)
+                        if (open[k] == id) open[k--] = open[--nopen];
+                }
+            }
+            memmove(b, b + off, n - off), n -= off;
+        }
+        anet_tcp_close(c);
+    }
+}
+
+/* a POST with a body over h2c (one at a time, or as a batch of one), then a GET on the same client */
+static int s_client_h2_up(int many) {
+    h2raw d;
+    anet_addr a;
+    anet_client *c = 0;
+    anet_client_opts co;
+    anet_req q;
+    anet_resp r;
+    char url[80];
+    int rc, rc2 = ANET_ERR_NOMEM, e = 0;
+    memset(&d, 0, sizeof d);
+    anet_addr_parse(&a, "127.0.0.1:0", 0);
+    if (anet_tcp_listen(&d.l, &a, 8) != ANET_OK) return ANET_ERR_NOMEM;
+    anet_sock_local(d.l, &a);
+    if (anet_thread_start(&d.t, h2raw_main, &d) != ANET_OK) {
+        anet_tcp_close(d.l);
+        return ANET_ERR_NOMEM;
+    }
+    memset(&co, 0, sizeof co);
+    snprintf(url, sizeof url, "http://127.0.0.1:%u/up", (unsigned)a.port);
+    if ((rc = anet_client_new(&c, &co)) == 0) {
+        memset(&q, 0, sizeof q);
+        q.url = url, q.method = "POST", q.body = "abc", q.body_len = 3, q.http_version = 2, q.timeout_ms = 5000;
+        rc = many ? anet_client_do_many(c, &q, &r, 1, &e) : anet_client_do(c, &q, &r);
+        if (!rc) anet_resp_free(&r);
+        q.method = "GET", q.body = 0, q.body_len = 0;
+        if ((rc2 = anet_client_do(c, &q, &r)) == 0) anet_resp_free(&r);
+        anet_client_free(c);
+    }
+    d.stop = 1;
+    anet_thread_join(d.t);
+    anet_tcp_close(d.l);
+    if (d.stale) printf("FAIL a request left half sent on a pooled HTTP/2 connection (%s, rc %d)\n", many ? "batch" : "one", rc), fails++;
+    return rc ? rc : rc2;
+}
+
+static int s_client_h2_one(void) { return s_client_h2_up(0); }
+static int s_client_h2_many(void) { return s_client_h2_up(1); }
+
 static void test_oom(void) {
     long total = 0;
     total += run_oom("inflate", s_inflate, 100);
     total += run_oom("HPACK", s_hpack, 100);
     total += run_oom("HTTP/2 sessions", s_h2, 400);
+    total += run_oom("HTTP/2 requests going out", s_h2_send, 400);
     total += run_oom("SSE", s_sse, 100);
     total += run_oom("WebSocket frames", s_ws, 100);
     total += run_oom("HTTP/1.1 client and server", s_client_h1, 900);
     total += run_oom("HTTP/2 client and server", s_client_h2, 900);
+    total += run_oom("an HTTP/2 upload, then a GET", s_client_h2_one, 600);
+    total += run_oom("an HTTP/2 upload in a batch, then a GET", s_client_h2_many, 600);
     total += run_oom("WebSocket client and server", s_ws_net, 900);
     total += run_oom("DNS resolver (UDP, then TCP)", s_dns, 400);
-    printf("allocation failures: %ld injected over %ld runs (inflate, HPACK, HTTP/2, SSE, WebSocket, client and server over HTTP/1.1, HTTP/2 and "
-           "WebSocket, the DNS resolver); 0 crashes, 0 leaks\n",
+    printf("allocation failures: %ld injected over %ld runs (inflate, HPACK, HTTP/2, HTTP/2 requests going out, SSE, WebSocket, client and server "
+           "over HTTP/1.1, HTTP/2 and WebSocket, HTTP/2 uploads then a GET, the DNS resolver); 0 crashes, 0 leaks, no half-sent request pooled\n",
            injected, total);
 }
 

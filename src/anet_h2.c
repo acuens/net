@@ -498,7 +498,8 @@ static int frame(anet_h2 *h, int type, int flags, uint32_t id, const void *p, si
     hd[0] = (uint8_t)(n >> 16), hd[1] = (uint8_t)(n >> 8), hd[2] = (uint8_t)n;
     hd[3] = (uint8_t)type, hd[4] = (uint8_t)flags;
     hd[5] = (uint8_t)((id >> 24) & 0x7f), hd[6] = (uint8_t)(id >> 16), hd[7] = (uint8_t)(id >> 8), hd[8] = (uint8_t)id;
-    if ((rc = anet_buf_put(&h->out, hd, 9)) != 0) return rc;
+    if ((rc = anet_buf_room(&h->out, 9 + n)) != 0) return rc; /* the whole frame or nothing: never a header alone */
+    anet_buf_put(&h->out, hd, 9);
     return n ? anet_buf_put(&h->out, p, n) : ANET_OK;
 }
 
@@ -685,7 +686,7 @@ static int check_fields(const anet_header *hs, size_t n, int kind) {
             continue;
         }
         regular = 1;
-        if (forbidden(nm) || (!strcmp(nm, "te") && strcmp(hs[i].value, "trailers"))) return 0;
+        if (forbidden(nm) || (!strcmp(nm, "te") && strcmp(hs[i].value, "trailers")) || (kind == 2 && !strcmp(nm, "content-length"))) return 0;
     }
     if (kind == 0) return !st && m == 1 && s <= 1 && p <= 1 && a <= 1 && (connect ? !s && !p && a == 1 : s == 1 && p == 1);
     if (kind == 1) {
@@ -703,17 +704,15 @@ static int send_block(anet_h2 *h, uint32_t id, const anet_header *hs, size_t n, 
     for (i = 0; i < n; i++) cap += strlen(hs[i].name) + strlen(hs[i].value) + 12; /* the most HPACK can take */
     if (cap > (size_t)BLOCK_MAX * 16) return ANET_ERR_LIMIT;
     if (!(blk = (uint8_t *)anet_alloc(cap))) return ANET_ERR_NOMEM;
-    if ((rc = anet_hpack_encode(h->enc, hs, n, 1, blk, cap, &len)) != 0) {
-        anet_free(blk);
-        return rc == ANET_ERR_NOMEM ? rc : conn_error(h, E_INTERNAL, "HPACK");
-    }
-    do { /* HEADERS, then CONTINUATION frames of at most the peer's frame size */
+    if ((rc = anet_hpack_encode(h->enc, hs, n, 1, blk, cap, &len)) != 0 && rc != ANET_ERR_NOMEM) rc = conn_error(h, E_INTERNAL, "HPACK");
+    while (!rc && (first || off < len)) { /* HEADERS, then CONTINUATION frames of at most the peer's frame size */
         size_t k = len - off < h->peer.max_frame_size ? len - off : h->peer.max_frame_size;
         int fl = (off + k == len ? FL_END_HEADERS : 0) | (first && end ? FL_END_STREAM : 0);
         rc = frame(h, first ? F_HEADERS : F_CONT, fl, id, blk + off, k);
         off += k, first = 0;
-    } while (!rc && off < len);
+    }
     anet_free(blk);
+    if (rc) h->err = 1; /* the encoder's table moved, or a header block is cut: the peer can no longer follow */
     return rc;
 }
 
@@ -733,7 +732,10 @@ int anet_h2_request(anet_h2 *h, const anet_header *hs, size_t n, int end_stream,
     if (!(s = stream_new(h, h->next_id))) return ANET_ERR_NOMEM;
     *id = h->next_id;
     h->next_id += 2;
-    if ((rc = send_block(h, *id, hs, n, end_stream)) != 0) return rc;
+    if ((rc = send_block(h, *id, hs, n, end_stream)) != 0) {
+        drop(h, *id);
+        return rc;
+    }
     s->local_done = end_stream, s->head_req = !strcmp(anet_header_list_get(hs, n, ":method"), "HEAD");
     return ANET_OK;
 }
@@ -875,7 +877,7 @@ static int peer_initiated(const anet_h2 *h, uint32_t id) { return (id & 1) == (h
 static int body_len(h2s *s, const anet_header *hs, size_t n, int no_body) {
     uint64_t cl = 0;
     int r = anet_content_length(hs, n, &cl);
-    s->want = r > 0 && !no_body ? cl + 1 : 0;
+    s->want = no_body ? 1 : r > 0 ? cl + 1 : 0; /* no body: a length of 0, whatever the field says */
     return r < 0;
 }
 

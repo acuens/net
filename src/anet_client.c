@@ -725,6 +725,7 @@ static int one(anet_client *c, const target *t, rstate *s, const anet_header *h,
             one_rs[0] = s;
             int prc = 0;
             if (!(rc = h2_submit(c, p, t, s, h, nh))) prc = h2_pump(p, one_rs, 1, dl), rc = s->err;
+            else if (s->h2) prc = rc; /* the stream is open, its request not whole: the connection is not pooled */
             release(c, p, !prc);
             return rc;
         }
@@ -854,7 +855,7 @@ int anet_client_do_many(anet_client *c, const anet_req *reqs, anet_resp *resps, 
     dl = anet_deadline(reqs[0].timeout_ms > 0 ? reqs[0].timeout_ms : 30000);
     if (version != 1 && make_target(c, reqs[0].url, t) == ANET_OK && get_conn(c, t, version, dl, &p, &reused) == ANET_OK) {
         if (p->h2) {
-            int prc = 0;
+            int prc = 0, bad = 0;
             for (i = 0; i < n && !prc; i++) { /* the batch: one origin, no redirects, no streamed bodies */
                 const anet_req *q = &reqs[i];
                 rstate *s = &st[i];
@@ -873,13 +874,13 @@ int anet_client_do_many(anet_client *c, const anet_req *reqs, anet_resp *resps, 
                 } else if (!(hs = (anet_header *)anet_alloc((q->n_headers + 1) * sizeof *hs))) {
                     s->err = ANET_ERR_NOMEM, s->done = 1;
                 } else if ((s->err = filter_headers(q, 0, hs, q->n_headers + 1, &nh)) != 0 || (s->err = h2_submit(c, p, t2, s, hs, nh)) != 0) {
-                    s->done = 1; /* its own target (path and query), its own error */
+                    s->done = 1, bad |= s->h2; /* its own target and error; opened but not whole: the connection is not pooled */
                 }
                 anet_free(hs), hs = 0;
                 ptr[batch++] = s;
             }
             if (batch && !prc) prc = h2_pump(p, ptr, batch, dl);
-            release(c, p, !prc);
+            release(c, p, !prc && !bad);
             p = 0;
         } else {
             release(c, p, 1); /* HTTP/1.1: back to the pool for the requests one by one */
