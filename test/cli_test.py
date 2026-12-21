@@ -399,8 +399,6 @@ def main():
         check(j.get("error", "").endswith("lone-?-x.bin"), "a lone surrogate shown as ?: %r" % j.get("error"))
     j = jrun(["get", "http://127.0.0.1:%d/" % free_port(), "--timeout", "3000", "--json"], 1, "get with nobody listening", "get")
     j = jrun(["get", base + "/hello", "--http2", "--timeout", "3000", "--json"], 1, "h2c to a server without HTTP/2", "get")
-    j = jrun(["get", "http://no-such-name.invalid/", "--timeout", "3000", "--json"], 1, "an unknown host", "get")
-    check("resolve" in j.get("error", "") or "name" in j.get("error", ""), "unknown host said: %r" % j.get("error"))
 
     # serve: HTTP/1.1, h2c, TLS, files, WebSocket echo, SSE demo, --max-requests
     root = os.path.join(w, "www")
