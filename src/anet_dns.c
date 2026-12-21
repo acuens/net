@@ -347,7 +347,7 @@ static uint16_t new_id(void) {
 
 static int tcp_query(const anet_addr *srv, const char *name, dq *q, uint64_t dl) {
     uint8_t *buf;
-    size_t len, got, need, off = 0;
+    size_t len, got, need = 0, off = 0; /* set before use; GCC -Os cannot tell */
     anet_sock *s;
     int rc;
     if (!(buf = (uint8_t *)anet_alloc(DNS_MAX + 2))) return ANET_ERR_NOMEM;

@@ -42,7 +42,7 @@ acuens-net --selftest --json                                      # run this fir
   the defaults.
 - `--proxy http://user:pass@host:port`, `socks5://...` (names resolved here) or `socks5h://...`
   (names sent to the proxy). Without it, `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` apply.
-- `--ca file.pem` adds roots to the system's; `--insecure` skips certificate checks (tests only).
+- `--ca file.pem` replaces the system roots; `--insecure` skips certificate checks (tests only).
 
 ## Fields
 

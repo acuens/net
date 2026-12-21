@@ -596,6 +596,7 @@ static int cmd_fetch(const args *a) {
         }
         fint(&w, "wire_bytes", (long long)rs.wire_bytes);
         if (a->set[O_SSE]) {
+            if (ev.oom) w.oom = 1; /* events lost to memory: the error object, not half an array */
             puts_(&w, ",\"events\":["), puts_(&w, ev.p ? ev.p : ""), puts_(&w, "]");
         } else if (a->set[O_OUT]) {
             fstr(&w, "out", a->str[O_OUT]);
@@ -954,7 +955,7 @@ static int cmd_loopback(const args *a) {
         goto done;
     }
     /* the certificate names localhost; plain TCP goes to the address itself */
-    snprintf(base, sizeof base, "%s://%s%s", tls ? "https" : "http", ipc || tls ? "localhost" : where, !ipc && tls ? strrchr(where, ':') : "");
+    snprintf(base, sizeof base, "%s://%.48s%.8s", tls ? "https" : "http", ipc || tls ? "localhost" : where, !ipc && tls ? strrchr(where, ':') : "");
     co.http_version = so.http2 ? 2 : 1;
     if ((rc = anet_client_new(&cl, &co)) != 0) goto done;
     snprintf(url, sizeof url, "%s/bytes?n=%llu", base, (unsigned long long)bytes);
@@ -1065,7 +1066,7 @@ static int cmd_bench(const args *a) {
         co.http_version = k == 1 ? 2 : 1;
         if (spawn(&s, &so, where, sizeof where) == ANET_OK) {
             /* 127.0.0.1, not localhost: ::1 first would add Happy Eyeballs' 250 ms to every handshake */
-            snprintf(url, sizeof url, k == 2 ? "https://%s/" : "http://%s/", where);
+            snprintf(url, sizeof url, k == 2 ? "https://%.64s/" : "http://%.64s/", where); /* where: 127.0.0.1:port */
             for (i = 0; i < 32; i++) rq[i].url = url;
             t0 = anet_os_now_ns();
             for (i = 0; i < reps; i++) {
