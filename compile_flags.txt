@@ -1,0 +1,7 @@
+-std=c99
+-Iinclude
+-Isrc
+-Ibuild/_deps/acuens-tls-v1.0.0/include
+-Wall
+-Wextra
+-Wpedantic

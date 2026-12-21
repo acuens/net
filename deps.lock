@@ -1,0 +1,24 @@
+# acuens/net builds against exactly this release of acuens/tls (./build.sh deps verifies every file).
+# Resolved into build/_deps/acuens-tls-v1.0.0/ from ACUENS_TLS_DIR, the verified cache, or the URL below.
+repo acuens/tls
+version 1.0.0
+tag v1.0.0
+commit 4703543c60e9045826b4ae5fce5a4a6f2448952c
+url https://github.com/acuens/tls/releases/download/v1.0.0/acuens-tls-v1.0.0-source.tar.gz
+tarball_sha256 b91c75587d39bf8906a73fc1c637522b3c346f37b605447c00f094498ad5c073
+file 1dff025010e647a6f34b5a6baee1d0af07682a7e066bb72a250f1cec361bd91c LICENSE
+file b92181f24c52e2d2ed490475e5071c016c00825db79b02cfbd9185a63d3a1310 include/acuens_tls.h
+file 9f4465bf6fbb50590cf358d5d25e3f86561351e258057b48fc6a6a7c832a09fc src/atls_internal.h
+file c6dcba5db6473fcf4f2cb726d6cbe44e94d0aafe40597eaa2c671c407e240ccf src/atls_aead.c
+file 0f6e87ea2e75bd0aa688bc6dcf1f87569742b3fe443055d245da569314523985 src/atls_c25519.c
+file 730efa5a1caf3176a05a6387e1b266e51b4805ae645008a10fd0a4660c5281fe src/atls_der.c
+file ae2d6202b8b7830786bedf998b42c8ac61b37b017ec5320abcafaf20a123f626 src/atls_ec.c
+file fe5811c6e386ecd76fd6f19f20f430a8330481080c4737239d6c3aa1cfb0558a src/atls_mlkem.c
+file 61d8b402c4b48ebddfd2bd6b66e0d8f20f1feaf3a914e2a833833075755375d8 src/atls_os.c
+file 0bb2c2595719044a608ab408fa8db81d695e9a805954c93ddd8eb3ab0409b6ab src/atls_rsa.c
+file bab5763dcc8a480a26a3f5a2574fbdce3f240e563339562e37165908813cea4e src/atls_self.c
+file 013f83830748d610126ff9bb8d0c819e9b4b18235401753dc0ad222f695ae931 src/atls_sha2.c
+file 1903159ab57b6deae3bc8c1affb28495bd7d41f23240e3e6e4b6a066da2b7902 src/atls_sha3.c
+file de5bfcdf4bff9bc54a8b8457c78987496c75284bef039dcd5fac6a52e6f9d0e8 src/atls_tls.c
+file be6504359dc2b060687343e57122a6bb1ff645dd5e6f8cf08d3bf9df70bc1f85 src/atls_util.c
+file 64520dd836b8b6cd0c30ca626b75d66fc77a4dc51c0a80627ccb22e671321b08 src/atls_x509.c

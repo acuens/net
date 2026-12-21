@@ -1,0 +1,2889 @@
+/*
+ * test_net.c - the tests of acuens/net: RFC vectors and negative cases for every layer (addresses,
+ * RFC 3986 URLs, the RFC 1035 codec, RFC 1950-1952 inflate, RFC 7541 HPACK appendix C, RFC 9113
+ * sessions with their attack guards, RFC 9112 messages and smuggling guards, WHATWG SSE, RFC 6455
+ * frames), then real sockets on 127.0.0.1: TCP deadlines, Happy Eyeballs, UDP, local IPC, a fake
+ * DNS server (UDP, TCP on truncation, spoofed ids, CNAME, NXDOMAIN, hosts file), the client and
+ * server over HTTP/1.1, HTTP/2, SSE and WebSocket, HTTP CONNECT and SOCKS5 proxies, TLS 1.3 with a
+ * test PKI (and wrong names, expired and untrusted certificates refused); allocation failures
+ * injected at every point; mutation fuzzing of every parser; a leak count over everything.
+ *
+ *   test_net [--fuzz N] [--work DIR] [--quick]
+ *   test_net --write-pki DIR      root.pem, leaf.pem, leaf.key, expired.pem, other.pem (TLS builds)
+ */
+#include "anet_internal.h"
+
+#ifndef ANET_NO_TLS
+#include "acuens_tls.h"
+#endif
+
+#include <stdio.h>
+#include <stdlib.h>
+
+#if defined(_WIN32)
+#include <direct.h>
+#define MKDIR(p) _mkdir(p)
+#else
+#include <sys/stat.h>
+#define MKDIR(p) mkdir((p), 0700)
+#endif
+
+static int checks, fails;
+#define CHECK(c, ...)                                                                                                                      \
+    do {                                                                                                                                   \
+        checks++;                                                                                                                          \
+        if (!(c)) {                                                                                                                        \
+            fails++;                                                                                                                       \
+            printf("FAIL %s:%d: ", __FILE__, __LINE__);                                                                                    \
+            printf(__VA_ARGS__);                                                                                                           \
+            printf("\n");                                                                                                                  \
+        }                                                                                                                                  \
+    } while (0)
+
+/* inflate vectors from Python's zlib and gzip (levels 9, 0, 6 + 1, 6, 1, 9) and the bytes they hold */
+static const char GZ_DYN[] =
+    "1f8b08000000000002ff75545b6e83400cfcf7297c84be1fc7a10db44809ad9a449172faaef1786def062904307ece8c77f83c8fcb9197f1c45fd7f9"
+    "f7ba9f3fcaf3f7799a0ec382dbbc4cfbe134dedd3f3c3e3dbfbcbebd0f6b10beeec6f52bb3c4ca053b953c8814eb655e763f178d647d1133a2e1c81e"
+    "a32e66278fe090d45bb2a29d452b92deac57f74232991f01c7d3df381cdcc3ea11e75e4b48f9096872b93fbc348d15cca1ee4c5d9c1b74641f9ca40e"
+    "192209a6800e18d479652c808df4c542ab5f79a8493bd0da26506c43089edabf6cf0e066a9db28284186fe6c4ed0984967a7025144c4a90f78a4268a"
+    "43844d8914b96a03c9b7920fab31993724a65b1968459436262c89132797609240884b930bfbe4fab54e96a6bf057aec754373900c43dfd69a61d189"
+    "045cb575b36a04e3207c58d141dba8a2803e5ab33aafea0d5a688748eb22cf69310d721c481edc9193c6ec3640b3e97f7b78c57f0cd4ac1bdc631274"
+    "19ce464a8d1b09503a0562aa82c556058161c4c61c5eb42f93b55b623340123c04102931ac2f6d6d8c1cf5d97284c32ac15037391ef42b97adbef8d6"
+    "71934567c92a3449f7ecb3fe03dc1c707508070000";
+static const char GZ_STORED[] =
+    "1f8b08000000000004ff01bc0243fdb85697c02a3958de56f633d5b082cb19cdd7dd1bf32e2ddf0801351a8e498ba4d7cacb47b70cec7e3d6d6d4778"
+    "e32144aeef3a75c806d5c3568cfe97fb79a6cd10e4b451ead2bd27202301cd331e87b01e277d09bf8169ce28e84a96fe88077f3e90b00ceca8fd850c"
+    "59e553c6eb16f19d0a4b27103e62b2ad864b7aae8a19a1493673c7f384a511d4f8d933c0bb5b498095dd49ec8a3ae11900e97012a891e7bab4c7ad31"
+    "9d22fb9fe95b2611352bf9ef256f4f8f5cdb7a0183d65012afe4cf2781c1d906f896fa762c809d6cc0a1a22dbf222a7835df1845238c5942f3c7ebf8"
+    "251410e8b7f83166c6dda91ccb012e20c22fd46c3d863b5d83b6e66542201f7b35e17da890833f1866c24db18797f9cfc6fa740febc4fc6838fb0b56"
+    "a8d909b02531f533da071482f63c13be7a033f7c1ebdde640e4e15db4c04252400a8be23cb27fd146049ff4831b2b8b94d89a433e636fbfb7ffdbb00"
+    "5b200437e4cf6704843821bedf0f89db9d5aa78226051d8eedf46ebdadd9c8ee68bb12ae633a1f7ed4fc25aa9e0a88ca975c215b870f8d2095d75781"
+    "73b83455851701cc7d160354183abd43a4c89fac3e07dccea8f04040ad9c5135a08e452fc9d32276194c21456c0d547c871830c0cfa1970adbf64dd0"
+    "a3b4f055dc8a1dcec1bcbeb1667b342b2e520e9ffdb4b78a4100981121affaa64ab3524956266f4325b7196d6a32467b0576e36d05e4ca73d677ce7b"
+    "7eec4edf50ea1a29e9a3e1e9fe5d9ff0e374dc492613fa03cc8ebdd33f36e94c407ec05e127ee1eee39d90f7720ba6c0ea0259fb5648f8dcda1db5cb"
+    "4ae401f79eb08733513769b93bf3439a010b01ddca1c933601dddbbf2a2faddc532b374761df2ca055af862c437ed4b7d8c83233b1b882828a477a1e"
+    "cfcc0aadb9e02f52a44ec8d23f37cea4aabcdd9cc06f5b96af53e44cc933e887062dbb98c9825c6b0a5f0d50775688b94ff1ab59208e733e1ee639bc"
+    "020000";
+static const char GZ_TWO[] =
+    "1f8b08000000000000ff7552490e83300cbce7157942f7e53969316d2470ab625489d75726933a80384481f18cc74bc2bd27ee3c93f8c710df43136f"
+    "4cf2ecebba0d8c2b72dd04a1cd76b73f1c4fe7cb358c22442b1aa3deab560f70c724502afa8d5cbdbe49e9d38fc25083a875e0335132ee4ce18ba456"
+    "52365d20c9d1a52bd76a2c24d3fe21e8e443a13546f6737e5a2b9330890e4d8ff1c14a69b2e1546ae4a25e500c482d5be34e7d5c9e482cc7544c071b"
+    "4cfd6a5b1836d233891b794cf24fba18dabc0898ad3c044b6d91953d18acbeb317341919eacb7d628d93a5ff00712cdc5abc0200001f8b0800000000"
+    "0004ffb354c8cc4bcb492c49cd4b2d494905b3b8b8b814f2524b0c0c8d8c4d4ccdcc2d2ca12a324ad3d27213f312934b53f38af3524bca33f352f2cb"
+    "21645e6a495e6a09575e6a497149516a622e8a5aa87e2e05a8a802d42228174a410c82900a55399949109310ce80580c550d52006542b480044038bd"
+    "2ab300a2136a0b441aa2192a04d50875575e6a0944164242bc826e2d820fb200622684849a8950001156805279a925201d30a741ede4823a01a12b2f"
+    "b504a4062100710d543d940285314205175414ea02880684342414a0ee4017862806d9c8859052403021aee702391d660d880db50a623448370843cc"
+    "42d20c12847a10620ec2dcbcd412a8ab116210d32024421ea2139984a850003b0aa11b6a1c441242425d09720694c905a521f2502d5cd0940e36102a"
+    "064fc120df423c96975a02f50c484c01968a411c88eba0b20a081188351012a2860b1a0f203550b770418c875a0ce140b4801421f315201c0889f039"
+    "c464902f11a10631006603172c778314814c458a6c886948b1863018ea242805330c1e34107ba1c20a101b41240018721df84c040000";
+static const char ZL_TEXT[] =
+    "789c7554496ec3300cbceb157a42f7e5396e43a70612b5681404c8eb0b8a4391949a836387e23a33d4f279a672ca856ade5fb79feb61fb2854bfceeb"
+    "7a5c0a5e5b590f4ba5bbfb87c7a7e797d7b7f7a505e17447ed34678ee507f654a82292ad97adecbe2f1299e50f9b110d47ee039fe2a2f66411d925b5"
+    "96b4e864918a495edaab792119cf8f8053fda5e5681e5a2fe5d86ba15aa83268fc983fbc248d168ca1e6ecfa858b1964641b3c719da48804981c3a60"
+    "50e6e5b10036d217aaa9f915aa3de904dad8048add1082a5b6931b3c9899eb0e0a0a90a13f9d133446d2f5b05045544a89279bf80d4d14aa1e362192"
+    "e52a0d04df4e3eacca64dc109fae31308a286c8c5b12238e1fc62480e0972616b6c9e5b44f16a6ff0f74dfeb0dcd41328ca45e0afc562c269180abb1"
+    "6e540d63ec840f2b3a181b1514d0c76816e7a65ea7857188b02efc1d165321c78564c1133961cc6903249bfc8e9797ffc540c3bac1dd274197ee6e4c"
+    "a17125014a6f090d61f1615b170486615b56159b0e54d6fb6ef1cd0049f0e040c47d1a9673ac8d91bd3e478e70590518fa26fb8bbe7139eacbb13641"
+    "1ae565cb1d748f1b874ffe0052968c30";
+static const char RAW_FIXED[] =
+    "cb48cdc9c957c020751412934b53f38a75f3524b1401";
+static const char GZ_FLAGS[] =
+    "1f8b081e0000000000ff0400616200006e616d652e747874006120636f6d6d656e740076a6658fdd0e83300885effb143cc2743fbac76193ce26ca96"
+    "5963e2d34f8486255e34b487f31d283e67e2099832bcd6f45987f4d8eefd1ce3886c25711c30d3a9aacf97ebad69efb843d6ed68ef02082bc7f4b0e5"
+    "1829ea92b87b2f4a823e4436da8ce08c5a8a1e9c80bf505fa90c3d283a316829bbbacbc2e4ff064cf94b38baa3cc0bf00314fdd91e2c010000";
+static const char TEXT_HEX[] =
+    "616375656e73206e657420677a69707a6c69626e6574687566666d616e687566666d616e696e666c61746530313233343536373839616375656e7368"
+    "7566666d616e6465666c61746520207a6c69627a6c6962687566666d616e0a6e6574696e666c6174657a6c696277696e646f77616375656e73207769"
+    "6e646f777a6c69626465666c617465696e666c617465206e6574696e666c61746577696e646f77696e666c617465200a77696e646f777a6c69622069"
+    "6e666c6174657a6c696230313233343536373839687566666d616e0a30313233343536373839687566666d616e616375656e730a616375656e736465"
+    "666c6174652030313233343536373839696e666c6174656e657420687566666d616e73747265616d3031323334353637383920696e666c6174650a20"
+    "6465666c617465696e666c6174656e65746e6574677a6970677a6970303132333435363738396465666c61746573747265616d6465666c6174652064"
+    "65666c617465696e666c617465303132333435363738390a303132333435363738396465666c6174653031323334353637383977696e646f7777696e"
+    "646f777a6c69620a677a69700a696e666c61746520696e666c61746577696e646f7777696e646f777a6c6962207a6c69626e6574616375656e736e65"
+    "74202077696e646f776465666c6174656e65740a7a6c6962206e65747a6c69620a677a697030313233343536373839687566666d616e303132333435"
+    "3637383977696e646f77696e666c617465696e666c61746530313233343536373839616375656e736465666c6174656e657430313233343536373839"
+    "30313233343536373839687566666d616e616375656e7330313233343536373839677a6970687566666d616e6465666c6174652073747265616d6465"
+    "666c6174656e65747a6c696220696e666c617465616375656e730a7a6c69623031323334353637383920696e666c6174656e65746465666c6174650a"
+    "0a0a206e657430313233343536373839696e666c617465687566666d616e616375656e736e657477696e646f7777696e646f776e65746e65740a6e65"
+    "7473747265616d687566666d616e616375656e73696e666c6174650a20687566666d616e206465666c617465687566666d616e687566666d616e7769"
+    "6e646f7777696e646f77207a6c696273747265616d30313233343536373839616375656e73687566666d616e7a6c6962687566666d616e77696e646f"
+    "777a6c69627a6c6962677a697073747265616d6465666c61746577696e646f77616375656e736465666c617465687566666d616e696e666c6174656e"
+    "6574616375656e73616375656e736e65746e657430313233343536373839616375656e7330313233343536373839677a697077696e646f7777696e64"
+    "6f776465666c6174653031323334353637383977696e646f772077696e646f77206e6574677a69707a6c6962677a6970696e666c6174650a68756666"
+    "6d616e303132333435363738396e65747a6c696230313233343536373839616375656e73696e666c617465696e666c6174656e65740a303132333435"
+    "363738390a696e666c6174656465666c617465616375656e733031323334353637383973747265616d2077696e646f77303132333435363738397374"
+    "7265616d616375656e737a6c69620a30313233343536373839203031323334353637383977696e646f770a677a69700a696e666c617465677a697064"
+    "65666c61746573747265616d7a6c69627a6c6962616375656e7320303132333435363738397a6c6962687566666d616e77696e646f77303132333435"
+    "363738396e6574696e666c6174653031323334353637383973747265616d73747265616d6e6574696e666c61746577696e646f7777696e646f777769"
+    "6e646f7773747265616d200a677a697030313233343536373839696e666c61746573747265616d73747265616d6465666c6174657a6c69626465666c"
+    "6174650a6465666c61746573747265616d696e666c6174650a0a0a0a206e65740a677a6970696e666c6174656e657473747265616d677a6970616375"
+    "656e736e6574687566666d616e677a69702020687566666d616e677a697077696e646f77687566666d616e20677a697077696e646f7773747265616d"
+    "73747265616d77696e646f770a2077696e646f77677a69706465666c6174650a616375656e73696e666c617465616375656e7373747265616d677a69"
+    "70616375656e7373747265616d20616375656e73616375656e733031323334353637383977696e646f777a6c69626e6574696e666c61746573747265"
+    "616d6465666c6174650a0a20696e666c6174657a6c6962677a69700a30313233343536373839616375656e7320303132333435363738393031323334"
+    "3536373839696e666c617465696e666c6174656465666c6174650a6e657473747265616d77696e646f776465666c6174652073747265616d73747265";
+static const char PLAIN_HEX[] =
+    "b85697c02a3958de56f633d5b082cb19cdd7dd1bf32e2ddf0801351a8e498ba4d7cacb47b70cec7e3d6d6d4778e32144aeef3a75c806d5c3568cfe97"
+    "fb79a6cd10e4b451ead2bd27202301cd331e87b01e277d09bf8169ce28e84a96fe88077f3e90b00ceca8fd850c59e553c6eb16f19d0a4b27103e62b2"
+    "ad864b7aae8a19a1493673c7f384a511d4f8d933c0bb5b498095dd49ec8a3ae11900e97012a891e7bab4c7ad319d22fb9fe95b2611352bf9ef256f4f"
+    "8f5cdb7a0183d65012afe4cf2781c1d906f896fa762c809d6cc0a1a22dbf222a7835df1845238c5942f3c7ebf8251410e8b7f83166c6dda91ccb012e"
+    "20c22fd46c3d863b5d83b6e66542201f7b35e17da890833f1866c24db18797f9cfc6fa740febc4fc6838fb0b56a8d909b02531f533da071482f63c13"
+    "be7a033f7c1ebdde640e4e15db4c04252400a8be23cb27fd146049ff4831b2b8b94d89a433e636fbfb7ffdbb005b200437e4cf6704843821bedf0f89"
+    "db9d5aa78226051d8eedf46ebdadd9c8ee68bb12ae633a1f7ed4fc25aa9e0a88ca975c215b870f8d2095d7578173b83455851701cc7d160354183abd"
+    "43a4c89fac3e07dccea8f04040ad9c5135a08e452fc9d32276194c21456c0d547c871830c0cfa1970adbf64dd0a3b4f055dc8a1dcec1bcbeb1667b34"
+    "2b2e520e9ffdb4b78a4100981121affaa64ab3524956266f4325b7196d6a32467b0576e36d05e4ca73d677ce7b7eec4edf50ea1a29e9a3e1e9fe5d9f"
+    "f0e374dc492613fa03cc8ebdd33f36e94c407ec05e127ee1eee39d90f7720ba6c0ea0259fb5648f8dcda1db5cb4ae401f79eb08733513769b93bf343"
+    "9a010b01ddca1c933601dddbbf2a2faddc532b374761df2ca055af862c437ed4b7d8c83233b1b882828a477a1ecfcc0aadb9e02f52a44ec8d23f37ce"
+    "a4aabcdd9cc06f5b96af53e44cc933e887062dbb98c9825c6b0a5f0d50775688b94ff1ab59208e73";
+
+/* ------------------------------------------------------------------ a counting allocator, shared by threads */
+
+static anet_mutex *mu;
+static long n_alloc, n_free, calls, fail_at = -1, injected, seq;
+
+/* every live block on a list: its size and its sequence number, for reports of leaks */
+typedef struct blk {
+    struct blk *prev, *next;
+    size_t size;
+    long seq;
+} blk;
+static blk head_blk = {&head_blk, &head_blk, 0, 0};
+
+static void *t_alloc(void *ctx, size_t n) {
+    blk *h = 0;
+    int fail;
+    (void)ctx;
+    anet_mutex_lock(mu);
+    fail = fail_at >= 0 && calls++ == fail_at;
+    if (fail) injected++;
+    anet_mutex_unlock(mu);
+    if (fail || !(h = (blk *)malloc(n + sizeof(blk) + 16))) return NULL;
+    anet_mutex_lock(mu);
+    h->size = n, h->seq = ++seq;
+    h->next = head_blk.next, h->prev = &head_blk;
+    head_blk.next->prev = h, head_blk.next = h;
+    n_alloc++;
+    anet_mutex_unlock(mu);
+    return (uint8_t *)h + sizeof(blk) + 16;
+}
+
+static void t_free(void *ctx, void *p) {
+    blk *h = (blk *)(void *)((uint8_t *)p - sizeof(blk) - 16);
+    (void)ctx;
+    anet_mutex_lock(mu);
+    h->prev->next = h->next, h->next->prev = h->prev;
+    n_free++;
+    anet_mutex_unlock(mu);
+    free(h);
+}
+
+static void show_live(long after) {
+    blk *b;
+    int k = 0;
+    anet_mutex_lock(mu);
+    for (b = head_blk.next; b != &head_blk && k < 12; b = b->next)
+        if (b->seq > after) printf("  live block #%ld of %lu bytes\n", b->seq, (unsigned long)b->size), k++;
+    anet_mutex_unlock(mu);
+}
+
+static void inject(long k) {
+    anet_mutex_lock(mu);
+    fail_at = k, calls = 0;
+    anet_mutex_unlock(mu);
+}
+
+static long live(void) {
+    long v;
+    anet_mutex_lock(mu);
+    v = n_alloc - n_free;
+    anet_mutex_unlock(mu);
+    return v;
+}
+
+/* ------------------------------------------------------------------ helpers */
+
+static size_t unhex(const char *h, uint8_t *out) {
+    size_t n = 0;
+    while (h[0] && h[1]) {
+        int a = h[0] <= '9' ? h[0] - '0' : (h[0] | 32) - 'a' + 10, b = h[1] <= '9' ? h[1] - '0' : (h[1] | 32) - 'a' + 10;
+        out[n++] = (uint8_t)(a << 4 | b);
+        h += 2;
+    }
+    return n;
+}
+
+static uint32_t rng = 0x2545f491u;
+static uint32_t rnd(void) {
+    rng ^= rng << 13, rng ^= rng >> 17, rng ^= rng << 5;
+    return rng;
+}
+
+static uint8_t big[1 << 20], big2[1 << 20], big3[1 << 20];
+static char work[512];
+
+static void path_of(char *out, size_t cap, const char *name) { snprintf(out, cap, "%s/%s", work, name); }
+
+static int put_file(const char *path, const void *d, size_t n) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    if (n) fwrite(d, 1, n, f);
+    return fclose(f);
+}
+
+static uint8_t pat(size_t i, unsigned seed) { return (uint8_t)(i * 31 + seed * 7 + (i >> 9)); }
+
+/* ------------------------------------------------------------------ addresses */
+
+static void test_addr(void) {
+    static const char *const good[][2] = {{"192.0.2.1", "192.0.2.1"},
+                                          {"0.0.0.0", "0.0.0.0"},
+                                          {"255.255.255.255:65535", "255.255.255.255:65535"},
+                                          {"::", "::"},
+                                          {"::1", "::1"},
+                                          {"[::1]:443", "[::1]:443"},
+                                          {"2001:DB8:0:0:8:800:200C:417A", "2001:db8::8:800:200c:417a"},
+                                          {"ff01:0:0:0:0:0:0:101", "ff01::101"},
+                                          {"2001:db8:0:0:0:0:2:1", "2001:db8::2:1"},
+                                          {"2001:db8:0:1:1:1:1:1", "2001:db8:0:1:1:1:1:1"},
+                                          {"2001:0:0:1:0:0:0:1", "2001:0:0:1::1"},
+                                          {"2001:db8:0:0:1:0:0:1", "2001:db8::1:0:0:1"},
+                                          {"::ffff:192.0.2.128", "192.0.2.128"},
+                                          {"[::ffff:10.0.0.1]:8080", "10.0.0.1:8080"},
+                                          {"64:ff9b::192.0.2.33", "64:ff9b::c000:221"},
+                                          {"[fe80::1%3]:80", "[fe80::1%3]:80"},
+                                          {"1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7:8"},
+                                          {"1::", "1::"},
+                                          {"::2:3:4:5:6:7:8", "0:2:3:4:5:6:7:8"}};
+    static const char *const bad[] = {"1.2.3", "1.2.3.4.5", "256.1.1.1", "01.2.3.4", "1.2.3.4:", "1.2.3.4:99999", "1.2.3.4:080", ":::",
+                                      "1:2:3:4:5:6:7:8:9", "1::2::3", "[::1", "[::1]x", "::1:", "12345::", "g::1", "", "fe80::1%x",
+                                      "[1.2.3.4]", "1.2.3.4 ", " 1.2.3.4", "1:2:3:4:5:6:7::8:9", "::1.2.3"};
+    anet_addr a, list[5];
+    char t[80];
+    size_t i;
+    for (i = 0; i < sizeof good / sizeof *good; i++) {
+        int rc = anet_addr_parse(&a, good[i][0], 0);
+        CHECK(rc == ANET_OK, "addr parse %s: %d", good[i][0], rc);
+        if (rc) continue;
+        anet_addr_format(&a, t, sizeof t, a.port != 0);
+        CHECK(!strcmp(t, good[i][1]), "addr %s formats as %s, want %s", good[i][0], t, good[i][1]);
+    }
+    for (i = 0; i < sizeof bad / sizeof *bad; i++) CHECK(anet_addr_parse(&a, bad[i], 0) != ANET_OK, "addr %s accepted", bad[i]);
+    CHECK(anet_addr_parse(&a, "10.0.0.1", 53) == ANET_OK && a.port == 53, "default port");
+    CHECK(anet_addr_format(&a, t, 5, 1) == ANET_ERR_LIMIT, "format into a short buffer");
+    anet_addr_parse(&list[0], "10.0.0.1", 0), anet_addr_parse(&list[1], "10.0.0.2", 0), anet_addr_parse(&list[2], "2001:db8::1", 0);
+    anet_addr_parse(&list[3], "2001:db8::2", 0), anet_addr_parse(&list[4], "10.0.0.3", 0);
+    anet_addr_sort(list, 5);
+    CHECK(list[0].family == 6 && list[1].family == 4 && list[2].family == 6 && list[3].family == 4 && list[4].family == 4 && list[1].ip[3] == 1 &&
+              list[2].ip[15] == 2 && list[4].ip[3] == 3,
+          "RFC 8305 interleaving");
+    CHECK(anet_addr_parse(&a, "127.9.9.9", 0) == ANET_OK && anet_addr_is_loopback(&a), "loopback v4");
+}
+
+/* ------------------------------------------------------------------ URLs */
+
+static void test_url(void) {
+    static const char *const v[][2] = {
+        /* RFC 3986 5.4.1 */
+        {"g:h", "g:h"},
+        {"g", "http://a/b/c/g"},
+        {"./g", "http://a/b/c/g"},
+        {"g/", "http://a/b/c/g/"},
+        {"/g", "http://a/g"},
+        {"//g", "http://g"},
+        {"?y", "http://a/b/c/d;p?y"},
+        {"g?y", "http://a/b/c/g?y"},
+        {"#s", "http://a/b/c/d;p?q#s"},
+        {"g#s", "http://a/b/c/g#s"},
+        {"g?y#s", "http://a/b/c/g?y#s"},
+        {";x", "http://a/b/c/;x"},
+        {"g;x", "http://a/b/c/g;x"},
+        {"g;x?y#s", "http://a/b/c/g;x?y#s"},
+        {"", "http://a/b/c/d;p?q"},
+        {".", "http://a/b/c/"},
+        {"./", "http://a/b/c/"},
+        {"..", "http://a/b/"},
+        {"../", "http://a/b/"},
+        {"../g", "http://a/b/g"},
+        {"../..", "http://a/"},
+        {"../../", "http://a/"},
+        {"../../g", "http://a/g"},
+        /* RFC 3986 5.4.2 */
+        {"../../../g", "http://a/g"},
+        {"../../../../g", "http://a/g"},
+        {"/./g", "http://a/g"},
+        {"/../g", "http://a/g"},
+        {"g.", "http://a/b/c/g."},
+        {".g", "http://a/b/c/.g"},
+        {"g..", "http://a/b/c/g.."},
+        {"..g", "http://a/b/c/..g"},
+        {"./../g", "http://a/b/g"},
+        {"./g/.", "http://a/b/c/g/"},
+        {"g/./h", "http://a/b/c/g/h"},
+        {"g/../h", "http://a/b/c/h"},
+        {"g;x=1/./y", "http://a/b/c/g;x=1/y"},
+        {"g;x=1/../y", "http://a/b/c/y"},
+        {"g?y/./x", "http://a/b/c/g?y/./x"},
+        {"g?y/../x", "http://a/b/c/g?y/../x"},
+        {"g#s/./x", "http://a/b/c/g#s/./x"},
+        {"g#s/../x", "http://a/b/c/g#s/../x"},
+        {"http:g", "http:g"}};
+    static const char *const bad[] = {"http://a b/", "http://host/\x01", "http://host/\r\nX: y", "http://host/%zz", "http://host/%4", "http://ho^st/",
+                                      "http://a@b@c/", "http://[::1/", "http://[1.2.3.4]/", "http://host:99999/", "http://host:12a/", "noscheme",
+                                      "://x", "1http://x", "http://h/\x7f", "http://h/a\tb", "http://[fe80::1%251]/"};
+    char out[600];
+    anet_url *u = (anet_url *)malloc(sizeof *u);
+    size_t i, n;
+    if (!u) return;
+    for (i = 0; i < sizeof v / sizeof *v; i++) {
+        int rc = anet_url_resolve(out, sizeof out, "http://a/b/c/d;p?q", v[i][0]);
+        CHECK(rc == ANET_OK && !strcmp(out, v[i][1]), "resolve %s: %s, want %s", v[i][0], out, v[i][1]);
+    }
+    CHECK(anet_url_resolve(out, sizeof out, "http://h", "x") == ANET_OK && !strcmp(out, "http://h/x"), "merge with an empty base path: %s", out);
+    CHECK(anet_url_resolve(out, 8, "http://a/b/c/d;p?q", "g") == ANET_ERR_LIMIT, "resolve into a short buffer");
+    CHECK(anet_url_resolve(out, sizeof out, "/relative", "g") == ANET_ERR_ARG, "a base without scheme");
+    CHECK(anet_url_parse(u, "https://[2001:db8::7]:8443/a/b?x=1&y=2#frag") == ANET_OK && u->host_ipv6 && !strcmp(u->host, "2001:db8::7") && u->port == 8443 &&
+              !strcmp(u->path, "/a/b") && !strcmp(u->query, "x=1&y=2") && !strcmp(u->fragment, "frag"),
+          "parse IPv6 URL");
+    CHECK(anet_url_parse(u, "http://example.com") == ANET_OK && u->port == 80 && !u->has_port && !u->path[0] && anet_url_target(u, out, sizeof out) == ANET_OK &&
+              !strcmp(out, "/"),
+          "defaults");
+    CHECK(anet_url_parse(u, "wss://h") == ANET_OK && u->port == 443 && anet_url_parse(u, "ws://h/p") == ANET_OK && u->port == 80, "ws ports");
+    CHECK(anet_url_parse(u, "HTTP://Example.COM:/x") == ANET_OK && !strcmp(u->scheme, "http") && !strcmp(u->host, "example.com") && u->port == 80 &&
+              !strcmp(u->path, "/x"),
+          "case and empty port");
+    CHECK(anet_url_parse(u, "http://user:pa%20ss@host/") == ANET_OK && !strcmp(u->userinfo, "user:pa%20ss"), "userinfo");
+    CHECK(anet_url_parse(u, "http://host/\xe4\xb8\xad?q=\xe6\x96\x87") == ANET_OK && !strcmp(u->path, "/%E4%B8%AD") && !strcmp(u->query, "q=%E6%96%87"),
+          "UTF-8 percent-encoded: %s", u->path);
+    CHECK(anet_url_parse(u, "http://h:8080/p?q#f") == ANET_OK && anet_url_format(u, out, sizeof out, 1) == ANET_OK && !strcmp(out, "http://h:8080/p?q#f"),
+          "format round trip: %s", out);
+    for (i = 0; i < sizeof bad / sizeof *bad; i++) CHECK(anet_url_parse(u, bad[i]) != ANET_OK, "URL accepted: %s", bad[i]);
+    CHECK(anet_url_resolve(out, sizeof out, "http://a/", "b\r\nc") != ANET_OK, "CR LF in a Location");
+    CHECK(anet_url_encode(out, sizeof out, "a b/c?\xff", 7, 1) == ANET_OK && !strcmp(out, "a%20b/c%3F%FF"), "encode: %s", out);
+    CHECK(anet_url_encode(out, sizeof out, "a/b", 3, 0) == ANET_OK && !strcmp(out, "a%2Fb"), "encode a slash");
+    CHECK(anet_url_decode(out, sizeof out, &n, "%41%42+c%7e", 11, 1) == ANET_OK && !strcmp(out, "AB c~") && n == 5, "decode");
+    CHECK(anet_url_decode(out, sizeof out, &n, "a%00b", 5, 0) == ANET_ERR_ARG, "an encoded NUL");
+    CHECK(anet_url_decode(out, sizeof out, &n, "a%4", 3, 0) == ANET_ERR_ARG && anet_url_decode(out, sizeof out, &n, "%zz", 3, 0) == ANET_ERR_ARG, "bad escapes");
+    CHECK(anet_url_decode(out, 3, &n, "abcd", 4, 0) == ANET_ERR_LIMIT, "decode limit");
+    free(u);
+}
+
+/* ------------------------------------------------------------------ DNS codec */
+
+static anet_dns_rr mk_rr(const char *name, uint16_t type, const char *data) {
+    anet_dns_rr r;
+    anet_addr a;
+    memset(&r, 0, sizeof r);
+    snprintf(r.name, sizeof r.name, "%s", name);
+    r.type = type, r.ttl = 60;
+    if (type == ANET_DNS_A || type == ANET_DNS_AAAA) {
+        anet_addr_parse(&a, data, 0);
+        memcpy(r.ip, a.ip, 16);
+    } else if (type == ANET_DNS_TXT) {
+        r.txt_len = strlen(data);
+        memcpy(r.txt, data, r.txt_len);
+    } else if (type == ANET_DNS_SRV) {
+        r.priority = 10, r.weight = 60, r.port = 5060;
+        snprintf(r.target, sizeof r.target, "%s", data);
+    } else {
+        snprintf(r.target, sizeof r.target, "%s", data);
+    }
+    return r;
+}
+
+static void test_dns_codec(void) {
+    static uint8_t b[4096];
+    static anet_dns_rr rr[8], in[6];
+    char longtxt[600], name[300];
+    anet_dns_msg m;
+    size_t n, k, i;
+    uint8_t want[64];
+    /* the query */
+    CHECK(anet_dns_encode_query(b, sizeof b, &n, 0xbeef, "Example.COM.", ANET_DNS_AAAA) == ANET_OK && n == 29 &&
+              !memcmp(b, "\xbe\xef\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07" "Example\x03" "COM\x00\x00\x1c\x00\x01", 29),
+          "query bytes");
+    memset(name, 'a', 63), name[63] = 0;
+    CHECK(anet_dns_encode_query(b, sizeof b, &n, 1, name, 1) == ANET_OK, "a 63-byte label");
+    memset(name, 'a', 64), name[64] = 0;
+    CHECK(anet_dns_encode_query(b, sizeof b, &n, 1, name, 1) == ANET_ERR_ARG, "a 64-byte label refused");
+    for (i = 0; i < 128; i++) name[2 * i] = 'a', name[2 * i + 1] = '.';
+    name[255] = 0;
+    CHECK(anet_dns_encode_query(b, sizeof b, &n, 1, name, 1) == ANET_ERR_ARG, "a name over 255 bytes refused");
+    CHECK(anet_dns_encode_query(b, sizeof b, &n, 1, "a..b", 1) == ANET_ERR_ARG && anet_dns_encode_query(b, sizeof b, &n, 1, "a b", 1) == ANET_ERR_ARG,
+          "empty labels and spaces refused");
+    /* a reply with every type, round trip */
+    memset(longtxt, 'x', 520), longtxt[520] = 0;
+    in[0] = mk_rr("svc.test", ANET_DNS_CNAME, "a.test"), in[1] = mk_rr("a.test", ANET_DNS_A, "192.0.2.7"), in[2] = mk_rr("a.test", ANET_DNS_AAAA, "2001:db8::7");
+    in[3] = mk_rr("svc.test", ANET_DNS_TXT, longtxt), in[4] = mk_rr("svc.test", ANET_DNS_SRV, "sip.test"), in[5] = mk_rr("svc.test", ANET_DNS_PTR, "svc.test");
+    CHECK(anet_dns_encode_reply(b, sizeof b, &n, 7, "svc.test", ANET_DNS_CNAME, 0, 0, in, 6) == ANET_OK, "encode a reply");
+    CHECK(anet_dns_decode_reply(b, n, 7, "SVC.test", ANET_DNS_CNAME, &m, rr, 8, &k) == ANET_OK && k == 6 && m.n_answer == 6, "decode the reply (%u)", (unsigned)k);
+    CHECK(!strcmp(rr[0].target, "a.test") && rr[1].ip[3] == 7 && rr[2].ip[15] == 7 && rr[3].txt_len == 520 && rr[4].port == 5060 && rr[4].priority == 10 &&
+              !strcmp(rr[4].target, "sip.test") && !strcmp(rr[5].target, "svc.test") && rr[1].ttl == 60,
+          "the records");
+    CHECK(anet_dns_decode_reply(b, n, 8, "svc.test", ANET_DNS_CNAME, &m, rr, 8, &k) == ANET_ERR_DNS, "another id");
+    CHECK(anet_dns_decode_reply(b, n, 7, "other.test", ANET_DNS_CNAME, &m, rr, 8, &k) == ANET_ERR_DNS, "another name");
+    CHECK(anet_dns_decode_reply(b, n, 7, "svc.test", ANET_DNS_A, &m, rr, 8, &k) == ANET_ERR_DNS, "another type");
+    b[2] &= 0x7f; /* QR off: a query, not a reply */
+    CHECK(anet_dns_decode_reply(b, n, 7, "svc.test", ANET_DNS_CNAME, &m, rr, 8, &k) == ANET_ERR_DNS, "QR off");
+    b[2] |= 0x80;
+    for (i = 0; i < n; i++) /* every truncation fails cleanly */
+        CHECK(anet_dns_decode(b, i, &m, rr, 8, &k) != ANET_OK || i >= n, "truncated at %u accepted", (unsigned)i);
+    /* compression: hand made, a pointer into the question and one to a suffix */
+    n = unhex("0001818000010002000000000377777707657861" "6d706c6503636f6d0000010001c00c000100010000003c00045db8d822" "0161c010000100010000003c00040a000001",
+              b);
+    CHECK(anet_dns_decode(b, n, &m, rr, 8, &k) == ANET_OK && k == 2 && !strcmp(rr[0].name, "www.example.com") && !strcmp(rr[1].name, "a.example.com") &&
+              rr[1].ip[0] == 10,
+          "compressed names: %s %s", rr[0].name, rr[1].name);
+    /* loops and lies */
+    n = unhex("123481800001000000000000c00c00010001", b); /* the question points at itself */
+    CHECK(anet_dns_decode(b, n, &m, rr, 8, &k) == ANET_ERR_DNS, "a self pointer");
+    n = unhex("12348180000100000000000001610000010001c00c", b);
+    b[12] = 0xc0, b[13] = 0x0e; /* a forward pointer */
+    CHECK(anet_dns_decode(b, n, &m, rr, 8, &k) == ANET_ERR_DNS, "a forward pointer");
+    n = unhex("12348180000100000000000040" "61" "00010001", b); /* label type 0x40 */
+    CHECK(anet_dns_decode(b, n, &m, rr, 8, &k) == ANET_ERR_DNS, "a reserved label type");
+    n = unhex("1234818000010063000000000161000001000" "1", b); /* 99 answers, none there */
+    CHECK(anet_dns_decode(b, n, &m, rr, 8, &k) == ANET_ERR_DNS, "counts past the end");
+    n = unhex("123481800001000100000000016100000100" "01c00c00010001000000010010c0000001", b); /* rdlength past the end */
+    CHECK(anet_dns_decode(b, n, &m, rr, 8, &k) == ANET_ERR_DNS, "rdlength past the end");
+    n = unhex("123481800001000100000000016100000100" "01c00c0001000100000001000500000000ff", b); /* an A record of 5 bytes */
+    CHECK(anet_dns_decode(b, n, &m, rr, 8, &k) == ANET_ERR_DNS, "an A record of 5 bytes");
+    /* a pointer chain longer than 32 jumps, each strictly backwards */
+    memset(b, 0, sizeof b);
+    memcpy(b, "\x12\x34\x81\x80\x00\x01\x00\x00\x00\x00\x00\x00", 12);
+    b[12] = 1, b[13] = 'a', b[14] = 0;
+    for (i = 0; i < 40; i++) b[15 + 2 * i] = 0xc0, b[16 + 2 * i] = (uint8_t)(i ? 15 + 2 * (i - 1) : 12);
+    n = 15 + 80;
+    b[n - 2] = 0xc0, b[n - 1] = (uint8_t)(15 + 2 * 38);
+    /* the question name is the last pointer: 40 jumps back to "a" */
+    memmove(b + 12, b + 12, 0);
+    {
+        uint8_t m2[200];
+        size_t q = 0;
+        memcpy(m2, b, 12), q = 12;
+        m2[4] = 0, m2[5] = 1, m2[6] = 0, m2[7] = 1;
+        memcpy(m2 + q, "\x01" "a\x00\x00\x01\x00\x01", 7), q += 7; /* the question "a" at 12 */
+        for (i = 0; i < 40; i++) m2[q] = 0xc0, m2[q + 1] = (uint8_t)(i ? q - 2 : 12), q += 2;
+        /* the answer's name: the last pointer of the chain */
+        m2[q] = 0xc0, m2[q + 1] = (uint8_t)(q - 2), q += 2;
+        memcpy(m2 + q, "\x00\x01\x00\x01\x00\x00\x00\x01\x00\x04\x01\x02\x03\x04", 14), q += 14;
+        CHECK(anet_dns_decode(m2, q, &m, rr, 8, &k) == ANET_ERR_DNS, "41 jumps refused");
+    }
+    unhex("0001", want);
+    (void)want;
+}
+
+/* ------------------------------------------------------------------ inflate */
+
+static int inflate_stream(int fmt, const uint8_t *in, size_t n, size_t step, size_t room, uint8_t *out, size_t cap, size_t *len) {
+    anet_inflate *z;
+    size_t off = 0, o = 0;
+    int rc = anet_inflate_new(&z, fmt, 0);
+    if (rc) return rc;
+    for (;;) {
+        size_t used, made, give = n - off < step ? n - off : step, r = cap - o < room ? cap - o : room;
+        rc = anet_inflate_run(z, in + off, give, &used, out + o, r, &made);
+        off += used, o += made;
+        if (rc < 0) break;
+        if (off == n && !made && !used) {
+            rc = anet_inflate_finish(z);
+            break;
+        }
+    }
+    anet_inflate_free(z);
+    *len = o;
+    return rc;
+}
+
+static void test_inflate(void) {
+    static uint8_t in[8192], text[4096], plain[1024];
+    static const struct {
+        const char *hex;
+        int fmt;
+        int what; /* 0 text, 1 plain, 2 text[0..300), 3 hello */
+    } v[] = {{GZ_DYN, ANET_INFLATE_GZIP, 0}, {GZ_STORED, ANET_INFLATE_GZIP, 1}, {GZ_TWO, ANET_INFLATE_GZIP, 0}, {ZL_TEXT, ANET_INFLATE_ZLIB, 0},
+             {RAW_FIXED, ANET_INFLATE_RAW, 3},  {GZ_FLAGS, ANET_INFLATE_GZIP, 2}, {GZ_DYN, ANET_INFLATE_AUTO, 0}, {ZL_TEXT, ANET_INFLATE_AUTO, 0},
+             {RAW_FIXED, ANET_INFLATE_AUTO, 3}};
+    static const char hello[] = "hello hello hello hello, acuens-net!";
+    size_t tl = unhex(TEXT_HEX, text), pl = unhex(PLAIN_HEX, plain), i, n, len;
+    uint8_t *out;
+    int rc;
+    for (i = 0; i < sizeof v / sizeof *v; i++) {
+        const uint8_t *want = v[i].what == 1 ? plain : v[i].what == 3 ? (const uint8_t *)hello : text;
+        size_t wl = v[i].what == 0 ? tl : v[i].what == 1 ? pl : v[i].what == 2 ? 300 : sizeof hello - 1;
+        n = unhex(v[i].hex, in);
+        rc = anet_inflate_buf(v[i].fmt, in, n, 1 << 20, &out, &len);
+        CHECK(rc == ANET_OK && len == wl && !memcmp(out, want, wl), "inflate vector %u: rc %d, %u bytes", (unsigned)i, rc, (unsigned)len);
+        anet_free(out);
+        rc = inflate_stream(v[i].fmt, in, n, 1, 1, big, sizeof big, &len); /* a byte in, a byte out */
+        CHECK(rc == ANET_OK && len == wl && !memcmp(big, want, wl), "inflate vector %u byte by byte: rc %d", (unsigned)i, rc);
+        rc = inflate_stream(v[i].fmt, in, n, 7, 13, big, sizeof big, &len);
+        CHECK(rc == ANET_OK && len == wl && !memcmp(big, want, wl), "inflate vector %u by 7 / 13: rc %d", (unsigned)i, rc);
+    }
+    /* checksums and lengths */
+    n = unhex(GZ_DYN, in);
+    in[n - 5] ^= 0x40;
+    CHECK(anet_inflate_buf(ANET_INFLATE_GZIP, in, n, 1 << 20, &out, &len) == ANET_ERR_DECOMPRESS, "a bad CRC-32");
+    n = unhex(GZ_DYN, in);
+    in[n - 2] ^= 1;
+    CHECK(anet_inflate_buf(ANET_INFLATE_GZIP, in, n, 1 << 20, &out, &len) == ANET_ERR_DECOMPRESS, "a bad ISIZE");
+    n = unhex(ZL_TEXT, in);
+    in[n - 1] ^= 1;
+    CHECK(anet_inflate_buf(ANET_INFLATE_ZLIB, in, n, 1 << 20, &out, &len) == ANET_ERR_DECOMPRESS, "a bad Adler-32");
+    n = unhex(ZL_TEXT, in);
+    in[1] ^= 1;
+    CHECK(anet_inflate_buf(ANET_INFLATE_ZLIB, in, n, 1 << 20, &out, &len) == ANET_ERR_DECOMPRESS, "a bad zlib header check");
+    n = unhex(GZ_FLAGS, in);
+    for (i = 0; i < n; i++) { /* every cut */
+        rc = anet_inflate_buf(ANET_INFLATE_GZIP, in, i, 1 << 20, &out, &len);
+        CHECK(rc == ANET_ERR_DECOMPRESS, "gzip cut at %u: %d", (unsigned)i, rc);
+        if (rc == ANET_OK) anet_free(out);
+    }
+    n = unhex(ZL_TEXT, in);
+    in[n++] = 0;
+    CHECK(anet_inflate_buf(ANET_INFLATE_ZLIB, in, n, 1 << 20, &out, &len) == ANET_ERR_DECOMPRESS, "a byte after the zlib stream");
+    n = unhex(GZ_DYN, in);
+    in[n++] = 'x';
+    CHECK(anet_inflate_buf(ANET_INFLATE_GZIP, in, n, 1 << 20, &out, &len) == ANET_ERR_DECOMPRESS, "junk after a gzip member");
+    /* the limit (a bomb), a reserved block type, a distance before the start, an over-subscribed code */
+    n = unhex(GZ_DYN, in);
+    CHECK(anet_inflate_buf(ANET_INFLATE_GZIP, in, n, 1000, &out, &len) == ANET_ERR_LIMIT, "max_out");
+    CHECK(anet_inflate_buf(ANET_INFLATE_GZIP, in, n, tl, &out, &len) == ANET_OK && len == tl, "max_out exactly");
+    anet_free(out);
+    memset(in, 0, 200);
+    in[0] = 0x07; /* final, type 3 */
+    CHECK(anet_inflate_buf(ANET_INFLATE_RAW, in, 4, 0, &out, &len) == ANET_ERR_DECOMPRESS, "block type 3");
+    /* fixed: literal 'a' (01100001 + 0x30 = 10010001), then length 3 distance 2 */
+    {
+        uint32_t bb = 0;
+        int bc = 0;
+        size_t o = 0;
+#define PB(v, nb)                                                                                                                          \
+    do {                                                                                                                                   \
+        bb |= (uint32_t)(v) << bc, bc += (nb);                                                                                             \
+        while (bc >= 8) in[o++] = (uint8_t)bb, bb >>= 8, bc -= 8;                                                                          \
+    } while (0)
+        PB(3, 3);    /* final, fixed */
+        PB(0x89, 8); /* 'a' = 0x91 reversed */
+        PB(0x20, 7); /* length 3: symbol 257 = 0000001, reversed 1000000 */
+        PB(0x08, 5); /* distance 2: code 1 = 00001, reversed 10000 */
+        PB(0, 7);
+        if (bc) in[o++] = (uint8_t)bb;
+#undef PB
+        CHECK(anet_inflate_buf(ANET_INFLATE_RAW, in, o, 0, &out, &len) == ANET_ERR_DECOMPRESS, "a distance before the first byte");
+    }
+    in[0] = 0x05, in[1] = 0xe0, in[2] = 0xff, in[3] = 0xff, in[4] = 0xff, in[5] = 0xff; /* dynamic: 19 code-length codes of length 7 */
+    CHECK(anet_inflate_buf(ANET_INFLATE_RAW, in, 16, 0, &out, &len) == ANET_ERR_DECOMPRESS, "an over-subscribed code");
+    in[0] = 0x01, in[1] = 0x05, in[2] = 0x00, in[3] = 0x00, in[4] = 0x00; /* stored: LEN 5, NLEN not its complement */
+    CHECK(anet_inflate_buf(ANET_INFLATE_RAW, in, 10, 0, &out, &len) == ANET_ERR_DECOMPRESS, "stored LEN / NLEN");
+    CHECK(anet_crc32(0, "123456789", 9) == 0xcbf43926u && anet_adler32(1, "Wikipedia", 9) == 0x11e60398u, "check values");
+}
+
+/* ------------------------------------------------------------------ HPACK */
+
+typedef struct hv {
+    const char *hex;
+    size_t n;
+    anet_header h[8];
+    size_t table;
+} hv;
+
+static void hpack_seq(const char *what, const hv *v, size_t nv, size_t table, int huff) {
+    anet_hpack *e = 0, *d = 0;
+    static uint8_t blk[512], want[512];
+    static char store[4096];
+    anet_header got[16];
+    size_t i, j, len, wl, c;
+    anet_hpack_new(&e, table), anet_hpack_new(&d, table);
+    for (i = 0; i < nv; i++) {
+        int rc = anet_hpack_encode(e, v[i].h, v[i].n, huff, blk, sizeof blk, &len);
+        wl = unhex(v[i].hex, want);
+        CHECK(rc == ANET_OK && len == wl && !memcmp(blk, want, wl), "%s.%u encode", what, (unsigned)i + 1);
+        rc = anet_hpack_decode(d, want, wl, got, 16, &c, store, sizeof store);
+        CHECK(rc == ANET_OK && c == v[i].n, "%s.%u decode %d", what, (unsigned)i + 1, rc);
+        for (j = 0; !rc && j < c && j < v[i].n; j++)
+            CHECK(!strcmp(got[j].name, v[i].h[j].name) && !strcmp(got[j].value, v[i].h[j].value), "%s.%u field %u", what, (unsigned)i + 1, (unsigned)j);
+        CHECK(anet_hpack_table_size(e) == v[i].table && anet_hpack_table_size(d) == v[i].table, "%s.%u table %u / %u, want %u", what, (unsigned)i + 1,
+              (unsigned)anet_hpack_table_size(e), (unsigned)anet_hpack_table_size(d), (unsigned)v[i].table);
+    }
+    anet_hpack_free(e), anet_hpack_free(d);
+}
+
+static int hdec(const char *hex, size_t table) {
+    static uint8_t b[256];
+    static char store[1024];
+    anet_header h[8];
+    size_t c, n = unhex(hex, b);
+    anet_hpack *d = 0;
+    int rc;
+    anet_hpack_new(&d, table);
+    rc = anet_hpack_decode(d, b, n, h, 8, &c, store, sizeof store);
+    anet_hpack_free(d);
+    return rc;
+}
+
+static void test_hpack(void) {
+#define R1 {":method", "GET"}, {":scheme", "http"}, {":path", "/"}, {":authority", "www.example.com"}
+#define R3 {":method", "GET"}, {":scheme", "https"}, {":path", "/index.html"}, {":authority", "www.example.com"}, {"custom-key", "custom-value"}
+#define S1 {":status", "302"}, {"cache-control", "private"}, {"date", "Mon, 21 Oct 2013 20:13:21 GMT"}, {"location", "https://www.example.com"}
+#define S2 {":status", "307"}, {"cache-control", "private"}, {"date", "Mon, 21 Oct 2013 20:13:21 GMT"}, {"location", "https://www.example.com"}
+#define S3                                                                                                                                 \
+    {":status", "200"}, {"cache-control", "private"}, {"date", "Mon, 21 Oct 2013 20:13:22 GMT"}, {"location", "https://www.example.com"},  \
+        {"content-encoding", "gzip"}, {"set-cookie", "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1"}
+    static const hv c3[3] = {{"828684410f7777772e6578616d706c652e636f6d", 4, {R1}, 57},
+                             {"828684be58086e6f2d6361636865", 5, {R1, {"cache-control", "no-cache"}}, 110},
+                             {"828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565", 5, {R3}, 164}};
+    static const hv c4[3] = {{"828684418cf1e3c2e5f23a6ba0ab90f4ff", 4, {R1}, 57},
+                             {"828684be5886a8eb10649cbf", 5, {R1, {"cache-control", "no-cache"}}, 110},
+                             {"828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf", 5, {R3}, 164}};
+    static const hv c5[3] = {{"4803333032580770726976617465611d4d6f6e2c203231204f637420323031332032303a31333a323120474d546e1768747470733a2f2f7777772e6578616d"
+                              "706c652e636f6d",
+                              4,
+                              {S1},
+                              222},
+                             {"4803333037c1c0bf", 4, {S2}, 222},
+                             {"88c1611d4d6f6e2c203231204f637420323031332032303a31333a323220474d54c05a04677a69707738666f6f3d4153444a4b48514b425a584f515745"
+                              "4f50495541585157454f49553b206d61782d6167653d333630303b2076657273696f6e3d31",
+                              6,
+                              {S3},
+                              215}};
+    static const hv c6[3] = {{"488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3", 4, {S1}, 222},
+                             {"4883640effc1c0bf", 4, {S2}, 222},
+                             {"88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270"
+                              "fb5291f9587316065c003ed4ee5b1063d5007",
+                              6,
+                              {S3},
+                              215}};
+    static const hv c21[1] = {{"400a637573746f6d2d6b65790d637573746f6d2d686561646572", 1, {{"custom-key", "custom-header"}}, 55}};
+    static const hv c24[1] = {{"82", 1, {{":method", "GET"}}, 0}};
+    anet_hpack *e = 0, *d = 0;
+    uint8_t blk[64];
+    char store[256], s[64];
+    anet_header h[4];
+    size_t len, c;
+    hpack_seq("C.2.1", c21, 1, 4096, 0);
+    hpack_seq("C.2.4", c24, 1, 4096, 0);
+    hpack_seq("C.3", c3, 3, 4096, 0);
+    hpack_seq("C.4", c4, 3, 4096, 1);
+    hpack_seq("C.5", c5, 3, 256, 0);
+    hpack_seq("C.6", c6, 3, 256, 1);
+    /* C.2.2, C.2.3: representations the encoder does not choose, decoded */
+    CHECK(hdec("040c2f73616d706c652f70617468", 4096) == ANET_OK, "C.2.2");
+    CHECK(hdec("100870617373776f726406736563726574", 4096) == ANET_OK, "C.2.3");
+    /* C.1: integers (5-bit prefix through a size update; 7-bit through an index) */
+    anet_hpack_new(&e, 4096), anet_hpack_new(&d, 4096);
+    anet_hpack_set_max(e, 10);
+    CHECK(anet_hpack_encode(e, h, 0, 0, blk, sizeof blk, &len) == ANET_OK && len == 1 && blk[0] == 0x2a, "C.1.1: 10 in 5 bits");
+    anet_hpack_set_max(e, 1337);
+    CHECK(anet_hpack_encode(e, h, 0, 0, blk, sizeof blk, &len) == ANET_OK && len == 3 && blk[0] == 0x3f && blk[1] == 0x9a && blk[2] == 0x0a,
+          "C.1.2: 1337 in 5 bits");
+    CHECK(anet_hpack_decode(d, (const uint8_t *)"\xaa", 1, h, 4, &c, store, sizeof store) == ANET_OK && c == 1 && !strcmp(h[0].name, "if-range"), "C.1.3: 42");
+    /* never indexed: authorization */
+    h[0].name = "authorization", h[0].value = "secret";
+    CHECK(anet_hpack_encode(e, h, 1, 0, blk, sizeof blk, &len) == ANET_OK && (blk[0] & 0xf0) == 0x10 && anet_hpack_table_size(e) == 0,
+          "authorization never indexed");
+    anet_hpack_free(e), anet_hpack_free(d);
+    /* strict Huffman and decoder limits */
+    CHECK(anet_huffman_decode((const uint8_t *)"\x1f\xff", 2, s, sizeof s, &len) == ANET_ERR_H2, "padding over 7 bits");
+    CHECK(anet_huffman_decode((const uint8_t *)"\x1e", 1, s, sizeof s, &len) == ANET_ERR_H2, "padding with a zero bit");
+    CHECK(anet_huffman_decode((const uint8_t *)"\xff\xff\xff\xff", 4, s, sizeof s, &len) == ANET_ERR_H2, "EOS in the string");
+    CHECK(anet_huffman_decode((const uint8_t *)"\x1f", 1, s, sizeof s, &len) == ANET_OK && len == 1 && s[0] == 'a', "'a' with 3 bits of padding");
+    CHECK(anet_huffman_encode("www.example.com", 15, blk, 4, &len) == ANET_ERR_LIMIT, "Huffman encode limit");
+    CHECK(hdec("3fe11f", 4096) == ANET_OK && hdec("3fe21f", 4096) != ANET_OK, "a size update of 4096 taken, 4097 refused");
+    CHECK(hdec("823f", 4096) != ANET_OK, "a size update after a field");
+    CHECK(hdec("80", 4096) != ANET_OK, "index 0");
+    CHECK(hdec("be", 4096) != ANET_OK, "index past the table");
+    CHECK(hdec("ffffffffffff7f", 4096) != ANET_OK, "an integer overflow");
+    CHECK(hdec("400a637573746f6d2d6b6579ff", 4096) != ANET_OK, "a string past the block");
+    CHECK(hdec("400178017900", 4096) == ANET_ERR_H2, "a NUL in a value is malformed");
+}
+
+/* ------------------------------------------------------------------ HTTP/2 sessions in memory */
+
+typedef struct hpeer {
+    anet_h2 *h;
+    struct hpeer *other;
+    int server, heads, ends, resets, goaways, pings, settings, closed;
+    uint32_t last_code, reset_ids[64];
+    size_t got[64];
+    uint32_t sum[64];
+    int body_len; /* the server answers each request with this many bytes */
+    int trailers;
+} hpeer;
+
+static int hp_cb(void *ctx, const anet_h2_event *ev) {
+    hpeer *p = (hpeer *)ctx;
+    uint32_t id = ev->stream;
+    size_t i;
+    switch (ev->type) {
+    case ANET_H2_HEADERS:
+    case ANET_H2_DATA:
+        if (ev->type == ANET_H2_HEADERS) p->heads++;
+        if (p->server && ev->end_stream) { /* the request is whole: the answer */
+            static const anet_header resp[2] = {{":status", "200"}, {"content-type", "application/octet-stream"}};
+            static const anet_header tr[1] = {{"x-checksum", "ok"}};
+            uint8_t *b = big3;
+            for (i = 0; i < (size_t)p->body_len; i++) b[i] = pat(i, id);
+            anet_h2_response(p->h, id, resp, 2, 0);
+            if (p->trailers) anet_h2_data(p->h, id, b, (size_t)p->body_len, 0), anet_h2_trailers(p->h, id, tr, 1);
+            else anet_h2_data(p->h, id, b, (size_t)p->body_len, 1);
+            break;
+        }
+        if (p->server || ev->type == ANET_H2_HEADERS) {
+            if (!p->server && ev->end_stream) p->ends++;
+            break;
+        }
+        if (id / 2 < 64) {
+            for (i = 0; i < ev->len; i++) p->sum[id / 2] += (uint32_t)(ev->data[i] == pat(p->got[id / 2] + i, id));
+            p->got[id / 2] += ev->len;
+        }
+        if (ev->end_stream) p->ends++;
+        break;
+    case ANET_H2_RESET:
+        if (p->resets < 64) p->reset_ids[p->resets] = id;
+        p->resets++, p->last_code = ev->error_code;
+        break;
+    case ANET_H2_GOAWAY: p->goaways++, p->last_code = ev->error_code; break;
+    case ANET_H2_PING_ACK: p->pings++; break;
+    case ANET_H2_SETTINGS: p->settings++; break;
+    case ANET_H2_CLOSED: p->closed++; break;
+    default: break;
+    }
+    return 0;
+}
+
+/* everything each side has to say, until both are quiet: rounds, or -1 when one fails */
+static int hp_pump(hpeer *a, hpeer *b, size_t chunk) {
+    int rounds = 0;
+    for (;;) {
+        int moved = 0, k;
+        for (k = 0; k < 2; k++) {
+            hpeer *from = k ? b : a, *to = k ? a : b;
+            const uint8_t *p;
+            size_t n;
+            if (anet_h2_out(from->h, &p, &n) != ANET_OK) return -1;
+            if (!n) continue;
+            if (n > chunk) n = chunk;
+            if (anet_h2_recv(to->h, p, n) != ANET_OK) return -1;
+            anet_h2_out_commit(from->h, n);
+            moved = 1;
+        }
+        if (!moved) return rounds;
+        if (++rounds > 200000) return -1;
+    }
+}
+
+static void hp_pair(hpeer *c, hpeer *s, const anet_h2_settings *cs, const anet_h2_settings *ss) {
+    memset(c, 0, sizeof *c), memset(s, 0, sizeof *s);
+    s->server = 1;
+    anet_h2_new(&c->h, 0, cs, hp_cb, c);
+    anet_h2_new(&s->h, 1, ss, hp_cb, s);
+    c->other = s, s->other = c;
+}
+
+static void hp_free(hpeer *c, hpeer *s) { anet_h2_free(c->h), anet_h2_free(s->h); }
+
+static void req_headers(anet_header *h, const char *path) {
+    h[0].name = ":method", h[0].value = "GET", h[1].name = ":scheme", h[1].value = "https";
+    h[2].name = ":authority", h[2].value = "a.test", h[3].name = ":path", h[3].value = path;
+}
+
+/* a raw client: the preface, SETTINGS, and frames of our making */
+static anet_buf raw;
+static anet_hpack *renc;
+
+static void raw_frame(int type, int flags, uint32_t id, const void *p, size_t n) {
+    uint8_t h[9];
+    h[0] = (uint8_t)(n >> 16), h[1] = (uint8_t)(n >> 8), h[2] = (uint8_t)n, h[3] = (uint8_t)type, h[4] = (uint8_t)flags;
+    h[5] = (uint8_t)(id >> 24), h[6] = (uint8_t)(id >> 16), h[7] = (uint8_t)(id >> 8), h[8] = (uint8_t)id;
+    anet_buf_put(&raw, h, 9);
+    if (n) anet_buf_put(&raw, p, n);
+}
+
+static void raw_start(void) {
+    raw.n = 0;
+    anet_hpack_free(renc), renc = 0;
+    anet_hpack_new(&renc, 4096);
+    anet_buf_put(&raw, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24);
+    raw_frame(4, 0, 0, 0, 0);
+}
+
+static void raw_headers(uint32_t id, int flags, const anet_header *h, size_t n) {
+    uint8_t b[1024];
+    size_t len;
+    anet_hpack_encode(renc, h, n, 0, b, sizeof b, &len);
+    raw_frame(1, flags, id, b, len);
+}
+
+/* a server session fed raw: its recv status and what it reported */
+static int raw_run(hpeer *s) {
+    int rc;
+    memset(s, 0, sizeof *s);
+    s->server = 1;
+    anet_h2_new(&s->h, 1, 0, hp_cb, s);
+    rc = anet_h2_recv(s->h, raw.p, raw.n);
+    return rc;
+}
+
+static void test_h2(void) {
+    hpeer c, s;
+    anet_header h[8], bad[8];
+    anet_h2_settings small;
+    uint32_t ids[32], id;
+    size_t i, done;
+    int rounds, rc, stalled = 0;
+    uint8_t w[8];
+    /* 32 streams at once, 70000 bytes each: flow control from the default windows of 65535 */
+    hp_pair(&c, &s, 0, 0);
+    s.body_len = 70000;
+    for (i = 0; i < 32; i++) {
+        req_headers(h, "/s");
+        rc = anet_h2_request(c.h, h, 4, 1, &ids[i]);
+        CHECK(rc == ANET_OK && ids[i] == 1 + 2 * i, "request %u: %d", (unsigned)i, rc);
+    }
+    for (rounds = 0; rounds < 100000; rounds++) { /* hand over a little at a time, watching for a stall */
+        const uint8_t *p;
+        size_t n, k;
+        int moved = 0;
+        for (k = 0; k < 2; k++) {
+            hpeer *from = k ? &s : &c, *to = k ? &c : &s;
+            anet_h2_out(from->h, &p, &n);
+            if (!n) continue;
+            anet_h2_recv(to->h, p, n);
+            anet_h2_out_commit(from->h, n);
+            moved = 1;
+            if (k && !stalled)
+                for (i = 0; i < 32; i++)
+                    if (anet_h2_queued(s.h, ids[i]) > 0) stalled = 1; /* data waits for a WINDOW_UPDATE */
+        }
+        if (!moved) break;
+    }
+    for (i = 0, done = 0; i < 32; i++) done += c.got[ids[i] / 2] == 70000 && c.sum[ids[i] / 2] == 70000;
+    CHECK(done == 32 && c.ends == 32, "32 streams of 70000 bytes: %u whole, %d ended", (unsigned)done, c.ends);
+    CHECK(stalled, "the server waited for WINDOW_UPDATE (flow control)");
+    CHECK(anet_h2_active(c.h) == 0 && anet_h2_active(s.h) == 0, "all streams closed: %u / %u", (unsigned)anet_h2_active(c.h), (unsigned)anet_h2_active(s.h));
+    /* PING, RST_STREAM, trailers, GOAWAY */
+    memcpy(w, "acuens!!", 8);
+    anet_h2_ping(c.h, w);
+    hp_pump(&c, &s, 1 << 20);
+    CHECK(c.pings == 1, "PING acknowledged");
+    s.body_len = 10, s.trailers = 1;
+    req_headers(h, "/t");
+    anet_h2_request(c.h, h, 4, 1, &id);
+    hp_pump(&c, &s, 1 << 20);
+    CHECK(c.got[id / 2] == 10 && c.heads >= 34, "a response with trailers");
+    req_headers(h, "/r");
+    anet_h2_request(c.h, h, 4, 0, &id); /* the request stays open */
+    hp_pump(&c, &s, 1 << 20);
+    anet_h2_reset(c.h, id, 8);
+    hp_pump(&c, &s, 1 << 20);
+    CHECK(s.resets == 1 && s.reset_ids[0] == id && s.last_code == 8, "RST_STREAM reached the server");
+    anet_h2_goaway(s.h, 0);
+    hp_pump(&c, &s, 1 << 20);
+    CHECK(c.goaways == 1 && !anet_h2_can_open(c.h) && anet_h2_request(c.h, h, 4, 1, &id) == ANET_ERR_STATE, "GOAWAY stops new streams");
+    hp_free(&c, &s);
+    /* a request body larger than the server's window, through a small frame size */
+    memset(&small, 0, sizeof small);
+    small.initial_window_size = 1000;
+    hp_pair(&c, &s, 0, &small);
+    s.body_len = 1;
+    h[0].name = ":method", h[0].value = "POST", h[1].name = ":scheme", h[1].value = "http", h[2].name = ":authority", h[2].value = "a", h[3].name = ":path",
+    h[3].value = "/u";
+    anet_h2_request(c.h, h, 4, 0, &id);
+    anet_h2_data(c.h, id, big, 300000, 1);
+    hp_pump(&c, &s, 777);
+    CHECK(c.ends == 1 && anet_h2_queued(c.h, id) == 0, "a 300000-byte upload through a 1000-byte window");
+    hp_free(&c, &s);
+    /* headers the client may not send */
+    hp_pair(&c, &s, 0, 0);
+    req_headers(bad, "/");
+    bad[4].name = "X-Upper", bad[4].value = "1";
+    CHECK(anet_h2_request(c.h, bad, 5, 1, &id) == ANET_ERR_ARG, "upper case refused on the way out");
+    bad[4].name = "connection", bad[4].value = "close";
+    CHECK(anet_h2_request(c.h, bad, 5, 1, &id) == ANET_ERR_ARG, "connection refused on the way out");
+    CHECK(anet_h2_request(c.h, bad, 3, 1, &id) == ANET_ERR_ARG, "no :path refused on the way out");
+    hp_free(&c, &s);
+    /* the same arriving at a server: stream errors */
+    {
+        static const char *const what[] = {"upper case", "no :path", "pseudo after regular", "connection", "te: gzip", "two :method", ":status in a request"};
+        int k;
+        for (k = 0; k < 7; k++) {
+            size_t n = 4;
+            req_headers(bad, "/");
+            if (k == 0) bad[n].name = "X-Upper", bad[n++].value = "1";
+            if (k == 1) n = 3;
+            if (k == 2) bad[0].name = "accept", bad[0].value = "*/*", bad[n].name = ":method", bad[n++].value = "GET";
+            if (k == 3) bad[n].name = "connection", bad[n++].value = "keep-alive";
+            if (k == 4) bad[n].name = "te", bad[n++].value = "gzip";
+            if (k == 5) bad[n].name = ":method", bad[n++].value = "PUT";
+            if (k == 6) bad[n].name = ":status", bad[n++].value = "200";
+            raw_start();
+            raw_headers(1, 5, bad, n);
+            rc = raw_run(&s);
+            CHECK(rc == ANET_OK && s.heads == 0 && anet_h2_active(s.h) == 0, "%s: a stream error, rc %d heads %d", what[k], rc, s.heads);
+            anet_h2_free(s.h);
+        }
+    }
+    /* connection errors: rapid reset, CONTINUATION flood, windows, frames */
+    raw_start();
+    for (i = 0; i < 250; i++) {
+        uint8_t cancel[4] = {0, 0, 0, 8};
+        req_headers(h, "/");
+        raw_headers((uint32_t)(1 + 2 * i), 5, h, 4);
+        raw_frame(3, 0, (uint32_t)(1 + 2 * i), cancel, 4);
+    }
+    rc = raw_run(&s);
+    CHECK(rc == ANET_ERR_H2 && anet_h2_goaway_code(s.h) == 11, "Rapid Reset: %d, GOAWAY %u", rc, anet_h2_goaway_code(s.h));
+    anet_h2_free(s.h);
+    raw_start();
+    req_headers(h, "/");
+    raw_headers(1, 1, h, 4); /* no END_HEADERS */
+    for (i = 0; i < 40; i++) raw_frame(9, 0, 1, "", 0);
+    rc = raw_run(&s);
+    CHECK(rc == ANET_ERR_H2 && anet_h2_goaway_code(s.h) == 11, "CONTINUATION flood: %d, GOAWAY %u", rc, anet_h2_goaway_code(s.h));
+    anet_h2_free(s.h);
+    {
+        static const struct {
+            int type, flags;
+            uint32_t id;
+            const char *payload;
+            size_t n;
+            uint32_t code;
+            const char *what;
+        } cases[] = {{8, 0, 0, "\x00\x00\x00\x00", 4, 1, "WINDOW_UPDATE of 0"},
+                     {8, 0, 0, "\x7f\xff\xff\xff", 4, 3, "a window past 2^31-1"},
+                     {0, 1, 5, "abc", 3, 1, "DATA on an idle stream"},
+                     {0, 0, 1, 0, 20000, 6, "a frame over SETTINGS_MAX_FRAME_SIZE"},
+                     {1, 4, 0, "", 0, 1, "HEADERS on stream 0"},
+                     {4, 0, 0, "\x00\x04\x80\x00\x00\x00", 6, 3, "SETTINGS_INITIAL_WINDOW_SIZE of 2^31"},
+                     {4, 0, 0, "\x00\x05\x00\x00\x00\x01", 6, 1, "SETTINGS_MAX_FRAME_SIZE of 1"},
+                     {4, 0, 0, "\x00\x04\x00", 3, 6, "SETTINGS of 3 bytes"},
+                     {4, 1, 0, "\x00\x00\x00\x00\x00\x00", 6, 6, "SETTINGS ACK with a payload"},
+                     {6, 0, 0, "\x01\x02", 2, 6, "PING of 2 bytes"},
+                     {6, 0, 3, "12345678", 8, 1, "PING on a stream"},
+                     {3, 0, 7, "\x00\x00\x00\x08", 4, 1, "RST_STREAM on an idle stream"},
+                     {7, 0, 1, "\x00\x00\x00\x00\x00\x00\x00\x00", 8, 1, "GOAWAY on a stream"},
+                     {5, 4, 1, "\x00\x00\x00\x02", 4, 1, "PUSH_PROMISE from a client"},
+                     {9, 4, 1, "", 0, 1, "CONTINUATION without HEADERS"}};
+        size_t k;
+        for (k = 0; k < sizeof cases / sizeof *cases; k++) {
+            raw_start();
+            raw_frame(cases[k].type, cases[k].flags, cases[k].id, cases[k].payload ? cases[k].payload : (const char *)big, cases[k].n);
+            rc = raw_run(&s);
+            CHECK(rc == ANET_ERR_H2 && anet_h2_goaway_code(s.h) == cases[k].code, "%s: rc %d, GOAWAY %u, want %u", cases[k].what, rc, anet_h2_goaway_code(s.h),
+                  cases[k].code);
+            anet_h2_free(s.h);
+        }
+    }
+    raw.n = 0;
+    anet_buf_put(&raw, "GET / HTTP/1.1\r\n\r\n", 18);
+    CHECK(raw_run(&s) == ANET_ERR_H2, "not the preface");
+    anet_h2_free(s.h);
+    raw.n = 0;
+    anet_buf_put(&raw, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24);
+    raw_frame(6, 0, 0, "12345678", 8);
+    CHECK(raw_run(&s) == ANET_ERR_H2 && anet_h2_goaway_code(s.h) == 1, "PING before SETTINGS");
+    anet_h2_free(s.h);
+    raw_start(); /* stream ids going down */
+    req_headers(h, "/");
+    raw_headers(3, 5, h, 4);
+    raw_headers(1, 5, h, 4);
+    CHECK(raw_run(&s) == ANET_ERR_H2 && anet_h2_goaway_code(s.h) == 1, "a smaller stream id");
+    anet_h2_free(s.h);
+    raw_start(); /* 101 open streams: the last refused */
+    for (i = 0; i < 101; i++) req_headers(h, "/"), raw_headers((uint32_t)(1 + 2 * i), 4, h, 4);
+    CHECK(raw_run(&s) == ANET_OK && s.resets == 0 && anet_h2_active(s.h) == 100, "100 streams at most: %u", (unsigned)anet_h2_active(s.h));
+    anet_h2_free(s.h);
+    /* PUSH_PROMISE to a client */
+    memset(&c, 0, sizeof c);
+    anet_h2_new(&c.h, 0, 0, hp_cb, &c);
+    raw.n = 0;
+    raw_frame(4, 0, 0, 0, 0);
+    raw_frame(5, 4, 1, "\x00\x00\x00\x02", 4);
+    CHECK(anet_h2_recv(c.h, raw.p, raw.n) == ANET_ERR_H2 && anet_h2_goaway_code(c.h) == 1, "PUSH_PROMISE refused by a client");
+    anet_h2_free(c.h);
+    anet_buf_free(&raw);
+    anet_hpack_free(renc), renc = 0;
+}
+
+/* ------------------------------------------------------------------ HTTP/1.1 messages */
+
+static int parse_head(const char *text, int request, anet_h1_head *hd, anet_header *hs, size_t max, char *buf) {
+    size_t n = strlen(text), len;
+    int r;
+    memcpy(buf, text, n + 1);
+    r = anet_h1_head_end((const uint8_t *)buf, n, &len);
+    if (r <= 0) return r < 0 ? ANET_ERR_HTTP : ANET_ERR_STATE;
+    return anet_h1_parse(hd, buf, len, request, hs, max);
+}
+
+static int framing(const char *text, int request, const char *method, int *kind, uint64_t *len) {
+    static char buf[2048];
+    anet_header hs[16];
+    anet_h1_head hd;
+    int rc = parse_head(text, request, &hd, hs, 16, buf);
+    return rc ? rc : anet_h1_framing(&hd, method, kind, len);
+}
+
+static int chunked(const char *in, char *out, size_t cap, size_t *len, size_t step) {
+    anet_chunked c;
+    size_t n = strlen(in), off = 0, o = 0;
+    int rc = ANET_OK;
+    memset(&c, 0, sizeof c);
+    while (off < n) {
+        const uint8_t *d;
+        size_t used, dl, give = n - off < step ? n - off : step;
+        rc = anet_chunked_step(&c, (const uint8_t *)in + off, give, &used, &d, &dl);
+        if (rc < 0) return rc;
+        if (dl && o + dl < cap) memcpy(out + o, d, dl), o += dl;
+        off += used;
+        if (rc == ANET_CLOSED) break;
+    }
+    out[o] = 0;
+    *len = o;
+    return off == n && rc == ANET_CLOSED ? ANET_OK : rc == ANET_CLOSED ? ANET_ERR_STATE : ANET_ERR_HTTP;
+}
+
+static void test_http1(void) {
+    static char buf[2048];
+    anet_header hs[16];
+    anet_h1_head hd;
+    anet_buf b;
+    int kind;
+    uint64_t len;
+    char out[256];
+    size_t n, step;
+    static const char *const bad_heads[] = {"GET / HTTP/1.1\nHost: a\n\n", "GET / HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n", "GET / HTTP/1.1\r\nHost : a\r\n\r\n",
+                                            "GET / HTTP/1.1\r\nHo st: a\r\n\r\n", "GET / HTTP/1.1\r\nHost: a\rb\r\n\r\n", "GET / HTTP/2.0\r\n\r\n",
+                                            "GET  / HTTP/1.1\r\n\r\n", "GET / HTTP/1.1 x\r\n\r\n", "G(T / HTTP/1.1\r\n\r\n", "GET / HTTP/1.1\r\n: v\r\n\r\n",
+                                            "GET / HTTP/1.1\r\nX: \x01\r\n\r\n"};
+    size_t i;
+    CHECK(parse_head("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Two:  spaced value \t\r\n\r\n", 0, &hd, hs, 16, buf) == ANET_OK && hd.status == 200 &&
+              hd.n == 2 && !strcmp(hs[0].name, "content-type") && !strcmp(hs[1].value, "spaced value") && hd.version == 11,
+          "a response head");
+    CHECK(parse_head("HTTP/1.0 404\r\n\r\n", 0, &hd, hs, 16, buf) == ANET_OK && hd.status == 404 && hd.version == 10 && !hd.reason[0], "no reason phrase");
+    CHECK(parse_head("POST /a?b=1 HTTP/1.1\r\nHost: x\r\n\r\n", 1, &hd, hs, 16, buf) == ANET_OK && !strcmp(hd.method, "POST") && !strcmp(hd.target, "/a?b=1"),
+          "a request head");
+    for (i = 0; i < sizeof bad_heads / sizeof *bad_heads; i++) CHECK(parse_head(bad_heads[i], 1, &hd, hs, 16, buf) != ANET_OK, "bad head %u accepted", (unsigned)i);
+    CHECK(parse_head("GET / HTTP/1.1\r\nHost: a\r\nX: \0y\r\n\r\n", 1, &hd, hs, 16, buf) != ANET_OK || hd.n < 2, "NUL");
+    CHECK(parse_head("GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n", 1, &hd, hs, 2, buf) == ANET_ERR_LIMIT, "header count limit");
+    /* framing: smuggling shapes refused */
+    CHECK(framing("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", 0, "GET", &kind, &len) == ANET_ERR_HTTP, "CL + TE");
+    CHECK(framing("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n", 1, 0, &kind, &len) == ANET_ERR_HTTP, "TE + CL in a request");
+    CHECK(framing("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n", 0, "GET", &kind, &len) == ANET_ERR_HTTP, "conflicting CL");
+    CHECK(framing("HTTP/1.1 200 OK\r\nContent-Length: 5, 6\r\n\r\n", 0, "GET", &kind, &len) == ANET_ERR_HTTP, "a conflicting CL list");
+    CHECK(framing("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n", 0, "GET", &kind, &len) == ANET_OK && kind == ANET_BODY_LENGTH && len == 5,
+          "identical CL");
+    CHECK(framing("HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n", 0, "GET", &kind, &len) == ANET_ERR_HTTP && framing("HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\n", 0, "GET", &kind, &len) == ANET_ERR_HTTP,
+          "signed CL");
+    CHECK(framing("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", 0, "GET", &kind, &len) == ANET_ERR_HTTP, "codings other than chunked");
+    CHECK(framing("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n", 0, "GET", &kind, &len) == ANET_ERR_HTTP, "TE twice");
+    CHECK(framing("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", 0, "GET", &kind, &len) == ANET_ERR_HTTP, "TE in HTTP/1.0");
+    CHECK(framing("HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n", 0, "GET", &kind, &len) == ANET_OK && kind == ANET_BODY_CHUNKED, "chunked");
+    CHECK(framing("HTTP/1.1 200 OK\r\n\r\n", 0, "GET", &kind, &len) == ANET_OK && kind == ANET_BODY_CLOSE, "read to the close");
+    CHECK(framing("HTTP/1.1 204 No Content\r\nContent-Length: 9\r\n\r\n", 0, "GET", &kind, &len) == ANET_OK && kind == ANET_BODY_NONE, "204");
+    CHECK(framing("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n", 0, "HEAD", &kind, &len) == ANET_OK && kind == ANET_BODY_NONE, "HEAD");
+    CHECK(framing("GET / HTTP/1.1\r\nHost: a\r\n\r\n", 1, 0, &kind, &len) == ANET_OK && kind == ANET_BODY_NONE, "a request without a body");
+    /* chunked: any split */
+    for (step = 1; step <= 64; step *= 4) {
+        CHECK(chunked("5;ext=1;b=\"q\"\r\nhello\r\nA\r\n0123456789\r\n0\r\nX-Trailer: 1\r\n\r\n", out, sizeof out, &n, step) == ANET_OK && n == 15 &&
+                  !strcmp(out, "hello0123456789"),
+              "chunked with extensions and trailers (step %u)", (unsigned)step);
+    }
+    CHECK(chunked("5\r\nhelloXX\r\n0\r\n\r\n", out, sizeof out, &n, 64) == ANET_ERR_HTTP, "missing CRLF after the data");
+    CHECK(chunked("5\nhello\r\n0\r\n\r\n", out, sizeof out, &n, 64) == ANET_ERR_HTTP, "a bare LF");
+    CHECK(chunked("g\r\n", out, sizeof out, &n, 64) == ANET_ERR_HTTP, "a size that is not hex");
+    CHECK(chunked("10000000000000000\r\n", out, sizeof out, &n, 64) != ANET_OK, "a size of 17 hex digits");
+    CHECK(chunked("-5\r\nhello\r\n0\r\n\r\n", out, sizeof out, &n, 64) == ANET_ERR_HTTP, "a negative size");
+    memset(&b, 0, sizeof b);
+    anet_chunk_put(&b, "abc", 3);
+    anet_chunk_put(&b, 0, 0);
+    CHECK(b.n == 13 && !memcmp(b.p, "3\r\nabc\r\n0\r\n\r\n", 13), "chunk encoding");
+    b.n = 0;
+    {
+        anet_header h[2];
+        h[0].name = "X-Injected", h[0].value = "a\r\nEvil: 1";
+        CHECK(anet_h1_request_head(&b, "GET", "/", "h", h, 1, 0, 0, -2, 0, 0, 0, 0) == ANET_ERR_ARG, "CR LF in a header value refused");
+        h[0].name = "Bad Name", h[0].value = "x";
+        CHECK(anet_h1_request_head(&b, "GET", "/", "h", h, 1, 0, 0, -2, 0, 0, 0, 0) == ANET_ERR_ARG, "a space in a name refused");
+        h[0].name = "Content-Length", h[0].value = "5";
+        CHECK(anet_h1_request_head(&b, "GET", "/", "h", h, 1, 0, 0, -2, 0, 0, 0, 0) == ANET_ERR_ARG, "framing fields from the caller refused");
+        CHECK(anet_h1_request_head(&b, "GET", "/a b", "h", 0, 0, 0, 0, -2, 0, 0, 0, 0) == ANET_ERR_ARG, "a space in the target refused");
+        CHECK(anet_h1_request_head(&b, "GET", "/", "h\r\nX: y", 0, 0, 0, 0, -2, 0, 0, 0, 0) == ANET_ERR_ARG, "CR LF in Host refused");
+        h[0].name = "X-Ok", h[0].value = "v";
+        CHECK(anet_h1_request_head(&b, "PUT", "/p", "h:8080", h, 1, 0, 0, 3, "ua", 1, "u", "p") == ANET_OK &&
+                  !strcmp((char *)b.p, "PUT /p HTTP/1.1\r\nHost: h:8080\r\nX-Ok: v\r\nUser-Agent: ua\r\nAccept-Encoding: gzip, deflate\r\n"
+                                       "Proxy-Authorization: Basic dTpw\r\nContent-Length: 3\r\n\r\n"),
+              "a request head: %s", (char *)b.p);
+    }
+    anet_buf_free(&b);
+}
+
+/* ------------------------------------------------------------------ SSE */
+
+typedef struct sse_log {
+    int n;
+    char type[8][32], data[8][64], id[8][16];
+    int64_t retry[8];
+} sse_log;
+
+static int sse_cb(void *ctx, const anet_sse_event *ev) {
+    sse_log *l = (sse_log *)ctx;
+    if (l->n < 8) {
+        snprintf(l->type[l->n], 32, "%s", ev->type);
+        snprintf(l->data[l->n], 64, "%.*s", (int)ev->data_len, ev->data);
+        snprintf(l->id[l->n], 16, "%s", ev->id);
+        l->retry[l->n] = ev->retry_ms;
+    }
+    l->n++;
+    return 0;
+}
+
+static int sse_run(const char *in, size_t n, size_t step, sse_log *l, size_t max) {
+    anet_sse_parser *p = 0;
+    size_t off;
+    int rc = anet_sse_new(&p, max, sse_cb, l);
+    memset(l, 0, sizeof *l);
+    for (off = 0; !rc && off < n; off += step) rc = anet_sse_feed(p, in + off, n - off < step ? n - off : step);
+    anet_sse_free(p);
+    return rc;
+}
+
+static void test_sse(void) {
+    static const char s1[] = "\xEF\xBB\xBF" "data: first\r\ndata:second\r\n\r\n: a comment\nevent: tick\nid: 42\ndata:  two spaces\n\nretry: 3000\nretry: 1x\ndata\n\n"
+                             "id: a\x00" "b\ndata: nul id ignored\r\r" "data: no end";
+    static const char s2[] = "id: 9\n\nevent: e\n\ndata: x\n\n";
+    sse_log l;
+    size_t step;
+    for (step = 1; step < sizeof s1; step = step * 3 + 1) {
+        int rc = sse_run(s1, sizeof s1 - 1, step, &l, 0);
+        CHECK(rc == ANET_OK && l.n == 4, "SSE step %u: %d events", (unsigned)step, l.n);
+        if (l.n < 4) continue;
+        CHECK(!strcmp(l.data[0], "first\nsecond") && !strcmp(l.type[0], "message") && !strcmp(l.id[0], ""), "data lines joined, BOM dropped: %s", l.data[0]);
+        CHECK(!strcmp(l.type[1], "tick") && !strcmp(l.id[1], "42") && !strcmp(l.data[1], " two spaces"), "event, id, one space dropped: [%s]", l.data[1]);
+        CHECK(!strcmp(l.data[2], "") && l.retry[2] == 3000 && !strcmp(l.type[2], "message"), "a field with no colon; retry digits only: %lld",
+              (long long)l.retry[2]);
+        CHECK(!strcmp(l.id[3], "42") && !strcmp(l.data[3], "nul id ignored"), "an id with NUL ignored; CR line ends: %s", l.id[3]);
+    }
+    CHECK(sse_run(s2, sizeof s2 - 1, 5, &l, 0) == ANET_OK && l.n == 1 && !strcmp(l.id[0], "9") && !strcmp(l.type[0], "message"),
+          "no data: nothing dispatched, the id kept, the type reset");
+    {
+        static char longev[3000];
+        memcpy(longev, "data: ", 6);
+        memset(longev + 6, 'x', 2000);
+        memcpy(longev + 2006, "\n\n", 3);
+        CHECK(sse_run(longev, 2008, 100, &l, 1000) == ANET_ERR_LIMIT, "an event over max_event_bytes");
+        CHECK(sse_run(longev, 2008, 100, &l, 4096) == ANET_OK && l.n == 1, "an event under the limit");
+    }
+    CHECK(sse_run("\xEF\xBB\xBF\xEF\xBB\xBF" "data: x\n\n", 15, 1, &l, 0) == ANET_OK && l.n == 0,
+          "only the first BOM is dropped (the second belongs to the field name: no data field)");
+}
+
+/* ------------------------------------------------------------------ WebSocket frames */
+
+static size_t frame_of(uint8_t *out, int fin, int op, int masked, const void *p, size_t n) {
+    static const uint8_t mask[4] = {0x11, 0x22, 0x33, 0x44};
+    size_t len;
+    anet_ws_frame(out, 1 << 20, &len, fin, op, masked ? mask : 0, p, n);
+    return len;
+}
+
+/* parse all of in: the last status; m: the last message */
+static int ws_run(int server, const uint8_t *in, size_t n, size_t max, anet_ws_msg *last, int *count, int *code) {
+    static uint8_t keep[1 << 17]; /* the last message outlives the parser */
+    anet_ws_parser p;
+    size_t off = 0;
+    int rc = ANET_WANT_READ;
+    anet_ws_parser_init(&p, server, max);
+    *count = 0;
+    while (off < n) {
+        size_t used;
+        anet_ws_msg m;
+        rc = anet_ws_parse(&p, in + off, n - off, &used, &m);
+        off += used;
+        if (rc == ANET_OK) {
+            (*count)++;
+            if (m.op != ANET_WS_PING) {
+                *last = m;
+                if (m.len <= sizeof keep) memcpy(keep, m.data, m.len), last->data = keep;
+            }
+            continue;
+        }
+        if (rc < 0 || !used) break;
+    }
+    *code = p.close_code;
+    anet_ws_parser_free(&p);
+    return rc;
+}
+
+static void test_ws(void) {
+    static uint8_t f[1 << 17];
+    anet_ws_msg m;
+    size_t n = 0;
+    int count, code, rc;
+    /* fragments with a ping between, from a client */
+    n = frame_of(f, 0, ANET_WS_TEXT, 1, "Hel", 3);
+    n += frame_of(f + n, 1, ANET_WS_PING, 1, "p", 1);
+    n += frame_of(f + n, 0, ANET_WS_CONT, 1, "lo \xe4\xb8", 5);
+    n += frame_of(f + n, 1, ANET_WS_CONT, 1, "\xad", 1);
+    rc = ws_run(1, f, n, 0, &m, &count, &code);
+    CHECK(rc == ANET_OK && count == 2 && m.op == ANET_WS_TEXT && m.len == 9 && !memcmp(m.data, "Hello \xe4\xb8\xad", 9), "fragments with a ping between");
+    n = frame_of(f, 1, ANET_WS_BINARY, 0, "\x00\xff\x80", 3);
+    CHECK(ws_run(0, f, n, 0, &m, &count, &code) == ANET_OK && m.op == ANET_WS_BINARY && m.len == 3, "binary from a server");
+    n = frame_of(f, 1, ANET_WS_BINARY, 0, big, 70000);
+    CHECK(ws_run(0, f, n, 0, &m, &count, &code) == ANET_OK && m.len == 70000 && !memcmp(m.data, big, 70000), "a 64-bit length frame");
+    n = frame_of(f, 1, ANET_WS_CLOSE, 1, "\x03\xe8" "bye", 5);
+    CHECK(ws_run(1, f, n, 0, &m, &count, &code) == ANET_OK && m.op == ANET_WS_CLOSE && m.code == 1000 && m.len == 3, "close 1000");
+    n = frame_of(f, 1, ANET_WS_CLOSE, 1, "", 0);
+    CHECK(ws_run(1, f, n, 0, &m, &count, &code) == ANET_OK && m.code == 1005, "close without a code");
+    /* refused */
+    {
+        static const struct {
+            const char *hex;
+            int server, code;
+            const char *what;
+        } bad[] = {{"810548656c6c6f", 1, 1002, "unmasked from a client"},
+                   {"81851122334459475f285e", 0, 1002, "masked from a server"},
+                   {"c100", 0, 1002, "RSV1"},
+                   {"a100", 0, 1002, "RSV2"},
+                   {"8300", 0, 1002, "reserved opcode 3"},
+                   {"8b00", 0, 1002, "reserved opcode 11"},
+                   {"8000", 0, 1002, "a continuation with no message"},
+                   {"0100" "0100", 0, 1002, "a new message inside one"},
+                   {"0900", 0, 1002, "a fragmented PING"},
+                   {"897e007e", 0, 1002, "a PING of 126 bytes"},
+                   {"887e0002", 0, 1002, "a non-minimal length"},
+                   {"827f0000000000000005", 0, 1002, "a non-minimal 64-bit length"},
+                   {"827f8000000000000000", 0, 1002, "a length with the top bit set"},
+                   {"880203ed", 0, 1002, "close code 1005 on the wire"},
+                   {"880203e7", 0, 1002, "close code 999"},
+                   {"880213ec", 0, 1002, "close code 5100"},
+                   {"880103", 0, 1002, "a close of one byte"},
+                   {"880403e8c328", 0, 1007, "a close reason that is not UTF-8"},
+                   {"8102c328", 0, 1007, "invalid UTF-8"},
+                   {"0102e4b8" "8001" "28", 0, 1007, "invalid UTF-8 across fragments"},
+                   {"8102e4b8", 0, 1007, "UTF-8 cut at the end of a message"},
+                   {"8103eda080", 0, 1007, "a surrogate"},
+                   {"8102c080", 0, 1007, "an overlong encoding"}};
+        size_t k;
+        for (k = 0; k < sizeof bad / sizeof *bad; k++) {
+            n = unhex(bad[k].hex, f);
+            rc = ws_run(bad[k].server, f, n, 0, &m, &count, &code);
+            CHECK(rc == ANET_ERR_WS && code == bad[k].code, "%s: rc %d code %d", bad[k].what, rc, code);
+        }
+    }
+    n = frame_of(f, 1, ANET_WS_BINARY, 0, big, 2000);
+    CHECK(ws_run(0, f, n, 1000, &m, &count, &code) == ANET_ERR_WS && code == 1009, "a message over the limit");
+    n = frame_of(f, 0, ANET_WS_BINARY, 0, big, 600);
+    n += frame_of(f + n, 1, ANET_WS_CONT, 0, big, 600);
+    CHECK(ws_run(0, f, n, 1000, &m, &count, &code) == ANET_ERR_WS && code == 1009, "fragments over the limit");
+    CHECK(anet_ws_frame(f, sizeof f, &n, 0, ANET_WS_PING, 0, "x", 1) == ANET_ERR_ARG && anet_ws_frame(f, sizeof f, &n, 1, ANET_WS_PING, 0, big, 126) == ANET_ERR_ARG,
+          "control frames are whole and short");
+}
+
+/* ------------------------------------------------------------------ the test PKI (TLS builds) */
+
+#ifndef ANET_NO_TLS
+typedef struct pki {
+    char root[4096], leaf[4096], key[1024], expired[4096], other[4096];
+} pki;
+
+static pki P;
+
+typedef struct der {
+    uint8_t b[2048];
+    size_t n;
+} der;
+
+static void dput(der *d, const void *p, size_t n) {
+    memcpy(d->b + d->n, p, n);
+    d->n += n;
+}
+
+/* wrap d->b[at..n) in a tag and a DER length */
+static void dwrap(der *d, size_t at, uint8_t tag) {
+    size_t len = d->n - at, h = len < 128 ? 2 : len < 256 ? 3 : 4;
+    memmove(d->b + at + h, d->b + at, len);
+    d->b[at] = tag;
+    if (h == 2) d->b[at + 1] = (uint8_t)len;
+    else if (h == 3) d->b[at + 1] = 0x81, d->b[at + 2] = (uint8_t)len;
+    else d->b[at + 1] = 0x82, d->b[at + 2] = (uint8_t)(len >> 8), d->b[at + 3] = (uint8_t)len;
+    d->n += h;
+}
+
+static void dname(der *d, const char *cn) {
+    size_t a = d->n, b, c, l = strlen(cn);
+    b = d->n, c = d->n;
+    (void)b;
+    dput(d, "\x06\x03\x55\x04\x03", 5);
+    dput(d, "\x0c", 1), d->b[d->n++] = (uint8_t)l, dput(d, cn, l);
+    dwrap(d, c, 0x30);
+    dwrap(d, a, 0x31);
+    dwrap(d, a, 0x30);
+}
+
+static void dint(der *d, const uint8_t *v, size_t n) { /* a positive INTEGER, minimal */
+    size_t at = d->n;
+    while (n > 1 && !v[0]) v++, n--;
+    if (v[0] & 0x80) d->b[d->n++] = 0;
+    dput(d, v, n);
+    dwrap(d, at, 0x02);
+}
+
+static size_t pem_of(char *out, const char *label, const uint8_t *der_, size_t n) {
+    size_t o = 0, i;
+    char b64[4096];
+    size_t bl = anet_b64_encode(b64, der_, n);
+    o += (size_t)sprintf(out + o, "-----BEGIN %s-----\n", label);
+    for (i = 0; i < bl; i += 64) o += (size_t)sprintf(out + o, "%.*s\n", (int)(bl - i < 64 ? bl - i : 64), b64 + i);
+    o += (size_t)sprintf(out + o, "-----END %s-----\n", label);
+    return o;
+}
+
+/* a certificate: subject cn signed by issuer (priv); ca: a CA; host: SANs for a leaf */
+static size_t mkcert(uint8_t *out, const char *cn, const char *issuer, const uint8_t pub[65], const uint8_t ipriv[32], const uint8_t ipub[65], int ca,
+                     const char *not_after, uint8_t serial) {
+    static const uint8_t alg[12] = {0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02};
+    der t, c;
+    uint8_t h[32], sig[64], ski[32], aki[32], s[1] = {0};
+    size_t at, ext;
+    memset(&t, 0, sizeof t), memset(&c, 0, sizeof c);
+    atls_sha256(pub, 65, ski);
+    atls_sha256(ipub, 65, aki);
+    dput(&t, "\xa0\x03\x02\x01\x02", 5);
+    s[0] = serial;
+    dint(&t, s, 1);
+    dput(&t, alg, 12);
+    dname(&t, issuer);
+    at = t.n;
+    dput(&t, "\x17\x0d" "200101000000Z", 15);
+    if (strlen(not_after) == 13) dput(&t, "\x17\x0d", 2), dput(&t, not_after, 13); /* UTCTime (years before 2050) */
+    else dput(&t, "\x18\x0f", 2), dput(&t, not_after, 15);                        /* GeneralizedTime */
+    dwrap(&t, at, 0x30);
+    dname(&t, cn);
+    dput(&t, "\x30\x59\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\x03\x42\x00", 26);
+    dput(&t, pub, 65);
+    ext = t.n;
+    if (ca) {
+        dput(&t, "\x30\x0f\x06\x03\x55\x1d\x13\x01\x01\xff\x04\x05\x30\x03\x01\x01\xff", 17); /* basicConstraints critical CA:TRUE */
+        dput(&t, "\x30\x0e\x06\x03\x55\x1d\x0f\x01\x01\xff\x04\x04\x03\x02\x01\x06", 16);     /* keyUsage critical keyCertSign, cRLSign */
+    } else {
+        dput(&t, "\x30\x0c\x06\x03\x55\x1d\x13\x01\x01\xff\x04\x02\x30\x00", 14);             /* basicConstraints critical, not a CA */
+        dput(&t, "\x30\x0e\x06\x03\x55\x1d\x0f\x01\x01\xff\x04\x04\x03\x02\x07\x80", 16);     /* keyUsage critical digitalSignature */
+        dput(&t, "\x30\x13\x06\x03\x55\x1d\x25\x04\x0c\x30\x0a\x06\x08\x2b\x06\x01\x05\x05\x07\x03\x01", 21); /* serverAuth */
+        dput(&t, "\x30\x1a\x06\x03\x55\x1d\x11\x04\x13\x30\x11\x82\x09" "localhost" "\x87\x04\x7f\x00\x00\x01", 28);
+        dput(&t, "\x30\x1f\x06\x03\x55\x1d\x23\x04\x18\x30\x16\x80\x14", 13), dput(&t, aki, 20); /* authorityKeyIdentifier */
+    }
+    dput(&t, "\x30\x1d\x06\x03\x55\x1d\x0e\x04\x16\x04\x14", 11), dput(&t, ski, 20); /* subjectKeyIdentifier */
+    dwrap(&t, ext, 0x30);
+    dwrap(&t, ext, 0xa3);
+    dwrap(&t, 0, 0x30);
+    atls_sha256(t.b, t.n, h);
+    atls_ecdsa_sign(ATLS_P256, sig, h, 32, ipriv);
+    dput(&c, t.b, t.n);
+    dput(&c, alg, 12);
+    at = c.n;
+    c.b[c.n++] = 0;
+    {
+        size_t q = c.n;
+        dint(&c, sig, 32);
+        dint(&c, sig + 32, 32);
+        dwrap(&c, q, 0x30);
+    }
+    dwrap(&c, at, 0x03);
+    dwrap(&c, 0, 0x30);
+    memcpy(out, c.b, c.n);
+    return c.n;
+}
+
+static void pki_make(void) {
+    uint8_t rpriv[32], rpub[65], lpriv[32], lpub[65], opriv[32], opub[65], d[2048];
+    der k;
+    size_t n;
+    atls_p256_keygen(rpriv, rpub), atls_p256_keygen(lpriv, lpub), atls_p256_keygen(opriv, opub);
+    n = mkcert(d, "acuens-net Test Root", "acuens-net Test Root", rpub, rpriv, rpub, 1, "491231235959Z", 1);
+    pem_of(P.root, "CERTIFICATE", d, n);
+    n = mkcert(d, "localhost", "acuens-net Test Root", lpub, rpriv, rpub, 0, "491231235959Z", 2);
+    pem_of(P.leaf, "CERTIFICATE", d, n);
+    n = mkcert(d, "localhost", "acuens-net Test Root", lpub, rpriv, rpub, 0, "210101000000Z", 3);
+    pem_of(P.expired, "CERTIFICATE", d, n);
+    n = mkcert(d, "Other Root", "Other Root", opub, opriv, opub, 1, "491231235959Z", 4);
+    pem_of(P.other, "CERTIFICATE", d, n);
+    /* PKCS #8: P-256 with its public key */
+    memset(&k, 0, sizeof k);
+    dput(&k, "\x02\x01\x00\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07", 24);
+    n = k.n;
+    dput(&k, "\x02\x01\x01\x04\x20", 5), dput(&k, lpriv, 32);
+    {
+        size_t q = k.n;
+        k.b[k.n++] = 0;
+        dput(&k, lpub, 65);
+        dwrap(&k, q, 0x03);
+        dwrap(&k, q, 0xa1);
+    }
+    dwrap(&k, n, 0x30);
+    dwrap(&k, n, 0x04);
+    dwrap(&k, 0, 0x30);
+    pem_of(P.key, "PRIV" "ATE KEY", k.b, k.n);
+    atls_wipe(rpriv, 32), atls_wipe(lpriv, 32), atls_wipe(opriv, 32), atls_wipe(k.b, sizeof k.b);
+}
+
+static int write_pki(const char *dir) {
+    static const char *const names[5] = {"root.pem", "leaf.pem", "leaf.key", "expired.pem", "other.pem"};
+    const char *const data[5] = {P.root, P.leaf, P.key, P.expired, P.other};
+    int i;
+    char path[600];
+    pki_make();
+    MKDIR(dir);
+    for (i = 0; i < 5; i++) {
+        snprintf(path, sizeof path, "%s/%s", dir, names[i]);
+        if (put_file(path, data[i], strlen(data[i]))) return 1;
+    }
+    {
+        char chain[8192];
+        snprintf(chain, sizeof chain, "%s%s", P.leaf, P.root);
+        snprintf(path, sizeof path, "%s/chain.pem", dir);
+        if (put_file(path, chain, strlen(chain))) return 1;
+    }
+    return 0;
+}
+#endif
+
+/* ------------------------------------------------------------------ servers in threads */
+
+typedef struct hstate {
+    char auth[64], cookie[64], keep[64], method[16];
+    size_t body_len;
+    uint32_t body_crc;
+    int hits;
+} hstate;
+
+static hstate HS;
+static uint8_t gzbody[1024];
+static size_t gzlen;
+
+static int ws_echo(void *ctx, anet_ws *ws, int op, const uint8_t *d, size_t n) {
+    (void)ctx;
+    return anet_ws_send(ws, op, d, n);
+}
+
+static void copy_hdr(char *dst, size_t cap, const anet_server_req *rq, const char *name) {
+    const char *v = anet_header_get(rq->headers, rq->n_headers, name);
+    snprintf(dst, cap, "%s", v ? v : "");
+}
+
+static int handler(void *ctx, const anet_server_req *rq, anet_server_resp *w) {
+    static const anet_header text[1] = {{"Content-Type", "text/plain"}};
+    static const anet_header gz[2] = {{"Content-Type", "text/plain"}, {"Content-Encoding", "gzip"}};
+    static const anet_header sse[1] = {{"Content-Type", "text/event-stream"}};
+    char loc[300], tmp[64];
+    (void)ctx;
+    HS.hits++;
+    if (!strcmp(rq->path, "/hello")) return anet_server_respond(w, 200, text, 1, "hello world", 11);
+    if (!strcmp(rq->path, "/chunked")) {
+        int rc = anet_server_start(w, 200, text, 1);
+        if (!rc) rc = anet_server_write(w, "part1-", 6);
+        if (!rc) rc = anet_server_write(w, "part2-", 6);
+        if (!rc) rc = anet_server_write(w, big, 100000);
+        return rc ? rc : anet_server_end(w);
+    }
+    if (!strcmp(rq->path, "/gzip")) return anet_server_respond(w, 200, gz, 2, gzbody, gzlen);
+    if (!strcmp(rq->path, "/bomb")) return anet_server_respond(w, 200, gz, 2, big2, 4000);
+    if (!strcmp(rq->path, "/big")) return anet_server_respond(w, 200, text, 1, big, sizeof big);
+    if (!strcmp(rq->path, "/echo")) {
+        copy_hdr(HS.auth, sizeof HS.auth, rq, "authorization");
+        copy_hdr(HS.cookie, sizeof HS.cookie, rq, "cookie");
+        copy_hdr(HS.keep, sizeof HS.keep, rq, "x-keep");
+        snprintf(HS.method, sizeof HS.method, "%s", rq->method);
+        HS.body_len = rq->body_len, HS.body_crc = anet_crc32(0, rq->body, rq->body_len);
+        snprintf(tmp, sizeof tmp, "%s %lu", rq->method, (unsigned long)rq->body_len);
+        return anet_server_respond(w, 200, text, 1, tmp, strlen(tmp));
+    }
+    if (!strcmp(rq->path, "/redirect")) { /* /redirect?CODE:URL */
+        anet_header h[2];
+        int code = atoi(rq->query);
+        const char *to = strchr(rq->query, ':');
+        snprintf(loc, sizeof loc, "%s", to ? to + 1 : "/echo");
+        h[0] = text[0], h[1].name = "Location", h[1].value = loc;
+        return anet_server_respond(w, code, h, 2, "moved", 5);
+    }
+    if (!strcmp(rq->path, "/sse")) {
+        int rc = anet_server_start(w, 200, sse, 1), i;
+        for (i = 1; !rc && i <= 3; i++) {
+            char id[8], data[32];
+            snprintf(id, sizeof id, "%d", i), snprintf(data, sizeof data, "line %d\nmore %d", i, i);
+            rc = anet_server_sse(w, i == 2 ? "special" : 0, data, id);
+        }
+        return rc ? rc : anet_server_end(w);
+    }
+    if (!strcmp(rq->path, "/ws")) return anet_server_ws_accept(w, rq), 0;
+    if (!strncmp(rq->path, "/files/", 7) || !strcmp(rq->path, "/files")) return anet_server_file(w, work, rq);
+    return anet_server_respond(w, 404, text, 1, "nope", 4);
+}
+
+static anet_server *start_server(int h2, const char *cert, const char *key, const char *ipc) {
+    anet_server_opts o;
+    anet_server *s = 0;
+    memset(&o, 0, sizeof o);
+    o.handler = handler, o.on_ws = ws_echo, o.http2 = h2, o.ipc_name = ipc;
+    if (cert) o.cert_pem = cert, o.cert_len = strlen(cert), o.key_pem = key, o.key_len = strlen(key);
+    if (anet_server_new(&s, &o) != ANET_OK) return 0;
+    if (anet_server_spawn(s) != ANET_OK) {
+        anet_server_free(s);
+        return 0;
+    }
+    return s;
+}
+
+static uint16_t port_of(anet_server *s) {
+    anet_addr a;
+    anet_server_addr(s, &a);
+    return a.port;
+}
+
+/* a scripted HTTP server: answers requests with responses in turn; a NULL response closes the connection */
+typedef struct script {
+    anet_sock *l;
+    const char *resp[8];
+    int n, stop;
+    anet_thread *t;
+} script;
+
+static void script_main(void *p) {
+    script *s = (script *)p;
+    int k = 0;
+    while (!s->stop && k < s->n) {
+        anet_sock *c = 0;
+        if (anet_tcp_accept(s->l, &c, 0, 200) != ANET_OK) continue;
+        while (k < s->n) {
+            char buf[4096];
+            size_t got = 0, n, end;
+            int rc = ANET_OK;
+            while (rc == ANET_OK && anet_h1_head_end((uint8_t *)buf, got, &end) <= 0 && got < sizeof buf) rc = anet_tcp_read(c, buf + got, sizeof buf - got, &n, 3000), got += rc ? 0 : n;
+            if (rc) break;
+            if (!s->resp[k]) {
+                k++;
+                break; /* close without an answer */
+            }
+            anet_tcp_write(c, s->resp[k], strlen(s->resp[k]), &n, 3000);
+            k++;
+        }
+        anet_tcp_close(c);
+    }
+}
+
+static uint16_t script_start(script *s) {
+    anet_addr a;
+    anet_addr_parse(&a, "127.0.0.1:0", 0);
+    anet_tcp_listen(&s->l, &a, 8);
+    anet_sock_local(s->l, &a);
+    anet_thread_start(&s->t, script_main, s);
+    return a.port;
+}
+
+static void script_stop(script *s) {
+    s->stop = 1;
+    anet_thread_join(s->t);
+    anet_tcp_close(s->l);
+}
+
+/* ------------------------------------------------------------------ a fake DNS server */
+
+typedef struct dnsd {
+    anet_sock *udp, *tcp;
+    anet_addr addr;
+    int stop, queries, tcp_queries;
+    anet_thread *t;
+} dnsd;
+
+static size_t dns_answer(dnsd *d, const uint8_t *q, size_t qn, uint8_t *out, size_t cap, int over_tcp, int *spoof) {
+    anet_dns_msg m;
+    static anet_dns_rr rr[48];
+    size_t n = 0, len = 0, k;
+    int rcode = 0, tc = 0;
+    (void)d;
+    *spoof = 0;
+    if (anet_dns_decode(q, qn, &m, rr, 0, &k) != ANET_OK) return 0;
+    if (!strcmp(m.qname, "a.test")) {
+        if (m.qtype == ANET_DNS_A) rr[n++] = mk_rr("a.test", ANET_DNS_A, "192.0.2.1");
+        if (m.qtype == ANET_DNS_AAAA) rr[n++] = mk_rr("a.test", ANET_DNS_AAAA, "2001:db8::1");
+    } else if (!strcmp(m.qname, "cname.test")) {
+        rr[n++] = mk_rr("cname.test", ANET_DNS_CNAME, "a.test");
+        if (m.qtype == ANET_DNS_A) rr[n++] = mk_rr("a.test", ANET_DNS_A, "192.0.2.1");
+    } else if (!strcmp(m.qname, "chain.test")) { /* only the CNAME: the resolver asks again */
+        rr[n++] = mk_rr("chain.test", ANET_DNS_CNAME, "a.test");
+    } else if (!strcmp(m.qname, "big.test")) {
+        if (!over_tcp) tc = 1;
+        else
+            for (k = 0; k < 30 && m.qtype == ANET_DNS_A; k++) {
+                char ip[32];
+                snprintf(ip, sizeof ip, "198.51.100.%u", (unsigned)k + 1);
+                rr[n++] = mk_rr("big.test", ANET_DNS_A, ip);
+            }
+    } else if (!strcmp(m.qname, "spoof.test")) {
+        *spoof = !over_tcp;
+        if (m.qtype == ANET_DNS_A) rr[n++] = mk_rr("spoof.test", ANET_DNS_A, "192.0.2.99");
+    } else if (!strcmp(m.qname, "txt.test")) {
+        rr[n++] = mk_rr("txt.test", ANET_DNS_TXT, "v=spf1 -all");
+    } else if (!strcmp(m.qname, "_sip._tcp.srv.test")) {
+        rr[n++] = mk_rr("_sip._tcp.srv.test", ANET_DNS_SRV, "sip.test");
+    } else if (!strcmp(m.qname, "1.2.0.192.in-addr.arpa")) {
+        rr[n++] = mk_rr("1.2.0.192.in-addr.arpa", ANET_DNS_PTR, "a.test");
+    } else if (!strcmp(m.qname, "fail.test")) {
+        rcode = 2;
+    } else if (!strcmp(m.qname, "slow.test")) {
+        return 0; /* never answered */
+    } else {
+        rcode = 3;
+    }
+    if (anet_dns_encode_reply(out, cap, &len, m.id, m.qname, m.qtype, rcode, tc, rr, n) != ANET_OK) return 0;
+    return len;
+}
+
+static void dnsd_main(void *p) {
+    dnsd *d = (dnsd *)p;
+    static uint8_t q[1024], r[8192];
+    while (!d->stop) {
+        anet_pollfd f[2];
+        f[0].sock = d->udp, f[0].events = ANET_POLL_IN, f[1].sock = d->tcp, f[1].events = ANET_POLL_IN;
+        if (anet_poll(f, 2, 50) <= 0) continue;
+        if (f[0].revents & ANET_POLL_IN) {
+            size_t n, len;
+            anet_addr from;
+            int spoof;
+            if (anet_udp_recv(d->udp, q, sizeof q, &n, &from, 0) == ANET_OK && (len = dns_answer(d, q, n, r, sizeof r, 0, &spoof)) != 0) {
+                d->queries++;
+                if (spoof) { /* first a reply with another id: it must be ignored */
+                    r[0] ^= 0x5a;
+                    r[len - 1] = 66;
+                    anet_udp_send(d->udp, r, len, &from);
+                    r[0] ^= 0x5a;
+                    r[len - 1] = 99;
+                }
+                anet_udp_send(d->udp, r, len, &from);
+            }
+        }
+        if (f[1].revents & ANET_POLL_IN) {
+            anet_sock *c = 0;
+            if (anet_tcp_accept(d->tcp, &c, 0, 0) == ANET_OK) {
+                size_t n = 0, got, len, need = 2;
+                int spoof;
+                while (n < need && anet_tcp_read(c, q + n, need - n, &got, 2000) == ANET_OK) {
+                    n += got;
+                    if (n == 2 && need == 2) need = 2 + ((size_t)q[0] << 8 | q[1]);
+                }
+                if (n == need && (len = dns_answer(d, q + 2, n - 2, r + 2, sizeof r - 2, 1, &spoof)) != 0) {
+                    r[0] = (uint8_t)(len >> 8), r[1] = (uint8_t)len;
+                    anet_tcp_write(c, r, len + 2, &got, 2000);
+                    d->tcp_queries++;
+                }
+                anet_tcp_close(c);
+            }
+        }
+    }
+}
+
+static int dnsd_start(dnsd *d) {
+    anet_addr a;
+    int tries;
+    memset(d, 0, sizeof *d);
+    for (tries = 0; tries < 20; tries++) {
+        anet_addr_parse(&a, "127.0.0.1:0", 0);
+        if (anet_udp_open(&d->udp, ANET_AF_INET) || anet_udp_bind(d->udp, &a)) return -1;
+        anet_sock_local(d->udp, &d->addr);
+        if (anet_tcp_listen(&d->tcp, &d->addr, 16) == ANET_OK) break;
+        anet_udp_close(d->udp), d->udp = 0;
+    }
+    if (!d->tcp) return -1;
+    return anet_thread_start(&d->t, dnsd_main, d);
+}
+
+static void dnsd_stop(dnsd *d) {
+    d->stop = 1;
+    anet_thread_join(d->t);
+    anet_udp_close(d->udp), anet_tcp_close(d->tcp);
+}
+
+/* ------------------------------------------------------------------ proxies */
+
+typedef struct proxyd {
+    anet_sock *l;
+    int socks, stop, tunnels, need_auth;
+    anet_thread *t;
+} proxyd;
+
+static void relay(anet_sock *a, anet_sock *b) {
+    static uint8_t buf[65536];
+    int idle = 0;
+    while (idle < 100) {
+        anet_pollfd f[2];
+        int i;
+        f[0].sock = a, f[0].events = ANET_POLL_IN, f[1].sock = b, f[1].events = ANET_POLL_IN;
+        if (anet_poll(f, 2, 50) <= 0) {
+            idle++;
+            continue;
+        }
+        idle = 0;
+        for (i = 0; i < 2; i++) {
+            size_t n, w;
+            if (!(f[i].revents & (ANET_POLL_IN | ANET_POLL_HUP))) continue;
+            if (anet_sock_read(f[i].sock, buf, sizeof buf, &n, 0) != ANET_OK) return;
+            if (anet_sock_write(i ? a : b, buf, n, &w, 3000) != ANET_OK) return;
+        }
+    }
+}
+
+static int read_n(anet_sock *s, uint8_t *b, size_t n) {
+    size_t off = 0, got;
+    while (off < n)
+        if (anet_tcp_read(s, b + off, n - off, &got, 3000) != ANET_OK) return -1;
+        else off += got;
+    return 0;
+}
+
+static void proxy_main(void *p) {
+    proxyd *x = (proxyd *)p;
+    while (!x->stop) {
+        anet_sock *c = 0, *t = 0;
+        anet_addr to;
+        uint8_t b[1024];
+        size_t n = 0, w;
+        if (anet_tcp_accept(x->l, &c, 0, 100) != ANET_OK) continue;
+        memset(&to, 0, sizeof to);
+        if (!x->socks) { /* CONNECT host:port, a head read byte by byte */
+            size_t end;
+            char host[300], *sp;
+            while (n < sizeof b - 1 && read_n(c, b + n, 1) == 0 && anet_h1_head_end(b, ++n, &end) <= 0) {}
+            b[n] = 0;
+            if (!strncmp((char *)b, "GET http://", 11)) { /* a forward proxy: the request goes on in origin form */
+                char *path, line[1100];
+                size_t hl;
+                if (x->need_auth && !strstr((char *)b, "Proxy-Authorization: Basic dXNlcjpwYXNz\r\n")) goto done;
+                path = strchr((char *)b + 11, '/');
+                hl = path ? (size_t)(path - (char *)b - 11) : 0;
+                if (!path || hl >= sizeof host) goto done;
+                memcpy(host, b + 11, hl), host[hl] = 0;
+                if (anet_addr_parse(&to, host, 80) || anet_tcp_connect(&t, &to, 2000)) goto done;
+                n = (size_t)snprintf(line, sizeof line, "GET %s", path);
+                anet_tcp_write(t, line, n, &w, 1000);
+                x->tunnels++;
+                relay(c, t);
+                goto done;
+            }
+            if (strncmp((char *)b, "CONNECT ", 8) || !(sp = strchr((char *)b + 8, ' ')) || (size_t)(sp - (char *)b - 8) >= sizeof host) goto done;
+            memcpy(host, b + 8, (size_t)(sp - (char *)b - 8)), host[sp - (char *)b - 8] = 0;
+            if (x->need_auth && !strstr((char *)b, "Proxy-Authorization: Basic dXNlcjpwYXNz\r\n")) {
+                anet_tcp_write(c, "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n", 66, &w, 1000);
+                goto done;
+            }
+            if (anet_addr_parse(&to, !strncmp(host, "localhost:", 10) ? "127.0.0.1" : host, 0) || anet_tcp_connect(&t, &to, 2000)) {
+                anet_tcp_write(c, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n", 47, &w, 1000);
+                goto done;
+            }
+            if (!to.port) {
+                char *colon = strrchr(host, ':');
+                to.port = (uint16_t)atoi(colon ? colon + 1 : "80");
+                anet_tcp_close(t), t = 0;
+                if (anet_tcp_connect(&t, &to, 2000)) goto done;
+            }
+            anet_tcp_write(c, "HTTP/1.1 200 Connection Established\r\n\r\n", 39, &w, 1000);
+        } else { /* SOCKS5 */
+            if (read_n(c, b, 2) || b[0] != 5 || read_n(c, b + 2, b[1])) goto done;
+            if (x->need_auth) {
+                size_t ul, pl;
+                char up[600];
+                anet_tcp_write(c, "\x05\x02", 2, &w, 1000);
+                if (read_n(c, b, 2) || b[0] != 1 || read_n(c, b + 2, b[1])) goto done;
+                ul = b[1], memcpy(up, b + 2, ul), up[ul] = ':';
+                if (read_n(c, b, 1) || read_n(c, b + 1, b[0])) goto done;
+                pl = b[0], memcpy(up + ul + 1, b + 1, pl), up[ul + 1 + pl] = 0;
+                anet_tcp_write(c, strcmp(up, "user:pass") ? "\x01\x01" : "\x01\x00", 2, &w, 1000);
+                if (strcmp(up, "user:pass")) goto done;
+            } else {
+                anet_tcp_write(c, "\x05\x00", 2, &w, 1000);
+            }
+            if (read_n(c, b, 4) || b[0] != 5 || b[1] != 1) goto done;
+            if (b[3] == 1) {
+                if (read_n(c, b + 4, 6)) goto done;
+                to.family = 4, memcpy(to.ip, b + 4, 4), to.port = (uint16_t)(b[8] << 8 | b[9]);
+            } else if (b[3] == 3) {
+                char host[300];
+                if (read_n(c, b + 4, 1) || read_n(c, b + 5, (size_t)b[4] + 2)) goto done;
+                memcpy(host, b + 5, b[4]), host[b[4]] = 0;
+                anet_addr_parse(&to, !strcmp(host, "localhost") ? "127.0.0.1" : host, 0);
+                to.port = (uint16_t)(b[5 + b[4]] << 8 | b[6 + b[4]]);
+            } else {
+                goto done;
+            }
+            if (!to.family || anet_tcp_connect(&t, &to, 2000)) {
+                anet_tcp_write(c, "\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00", 10, &w, 1000);
+                goto done;
+            }
+            anet_tcp_write(c, "\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00", 10, &w, 1000);
+        }
+        x->tunnels++;
+        relay(c, t);
+    done:
+        anet_tcp_close(c);
+        anet_tcp_close(t);
+    }
+}
+
+static uint16_t proxy_start(proxyd *x, int socks, int need_auth) {
+    anet_addr a;
+    memset(x, 0, sizeof *x);
+    x->socks = socks, x->need_auth = need_auth;
+    anet_addr_parse(&a, "127.0.0.1:0", 0);
+    anet_tcp_listen(&x->l, &a, 8);
+    anet_sock_local(x->l, &a);
+    anet_thread_start(&x->t, proxy_main, x);
+    return a.port;
+}
+
+static void proxy_stop(proxyd *x) {
+    x->stop = 1;
+    anet_thread_join(x->t);
+    anet_tcp_close(x->l);
+}
+
+/* ------------------------------------------------------------------ transport */
+
+static void test_transport(void) {
+    anet_sock *l = 0, *c = 0, *s = 0, *u1 = 0, *u2 = 0;
+    anet_addr a, peer, list[2];
+    char buf[64];
+    size_t n, w;
+    uint64_t t0;
+    int rc;
+    anet_addr_parse(&a, "127.0.0.1:0", 0);
+    CHECK(anet_tcp_listen(&l, &a, 8) == ANET_OK && anet_sock_local(l, &a) == ANET_OK && a.port, "listen on a free port");
+    t0 = anet_now_ms();
+    CHECK(anet_tcp_accept(l, &s, &peer, 100) == ANET_ERR_TIMEOUT && anet_now_ms() - t0 >= 90, "accept times out");
+    CHECK(anet_tcp_accept(l, &s, &peer, 0) == ANET_WANT_READ, "accept without waiting");
+    CHECK(anet_tcp_connect(&c, &a, 2000) == ANET_OK && anet_tcp_accept(l, &s, &peer, 2000) == ANET_OK && peer.family == ANET_AF_INET, "connect, accept");
+    CHECK(anet_tcp_write(c, "ping", 4, &w, 1000) == ANET_OK && w == 4 && anet_tcp_read(s, buf, sizeof buf, &n, 1000) == ANET_OK && n == 4, "a round trip");
+    t0 = anet_now_ms();
+    rc = anet_tcp_read(s, buf, sizeof buf, &n, 150);
+    CHECK(rc == ANET_ERR_TIMEOUT && anet_now_ms() - t0 >= 140 && anet_now_ms() - t0 < 2000, "a read deadline: %d after %llu ms", rc,
+          (unsigned long long)(anet_now_ms() - t0));
+    CHECK(anet_tcp_read(s, buf, sizeof buf, &n, 0) == ANET_WANT_READ, "a read without waiting");
+    CHECK(anet_tcp_shutdown(c) == ANET_OK && anet_tcp_read(s, buf, sizeof buf, &n, 1000) == ANET_CLOSED, "FIN seen as the end");
+    CHECK(anet_tcp_read(0, buf, 1, &n, 0) == ANET_ERR_ARG && anet_tcp_read(s, buf, 1, &n, -1) == ANET_ERR_ARG, "bad arguments");
+    anet_tcp_close(c), anet_tcp_close(s), c = s = 0;
+    /* Happy Eyeballs: the first address refuses (on Windows a refusal takes about 2 s), the second wins in time */
+    list[0] = a, list[1] = a;
+    anet_tcp_close(l), l = 0;
+    anet_addr_parse(&a, "127.0.0.1:0", 0);
+    anet_tcp_listen(&l, &a, 8), anet_sock_local(l, &a);
+    list[1] = a;
+    {
+        size_t win = 9;
+        t0 = anet_now_ms();
+        rc = anet_tcp_connect_happy(&c, list, 2, 5000, &win);
+        CHECK(rc == ANET_OK && win == 1 && anet_now_ms() - t0 < 1500, "Happy Eyeballs: %d, winner %u in %llu ms", rc, (unsigned)win,
+              (unsigned long long)(anet_now_ms() - t0));
+        anet_tcp_close(c), c = 0;
+        anet_tcp_accept(l, &s, &peer, 1000), anet_tcp_close(s), s = 0;
+    }
+    t0 = anet_now_ms();
+    rc = anet_tcp_connect(&c, list, 300);
+    CHECK(rc != ANET_OK && anet_now_ms() - t0 < 2500, "connect to a closed port fails within its deadline: %d", rc);
+    anet_tcp_close(l);
+    /* UDP */
+    anet_addr_parse(&a, "127.0.0.1:0", 0);
+    CHECK(anet_udp_open(&u1, ANET_AF_INET) == ANET_OK && anet_udp_bind(u1, &a) == ANET_OK && anet_sock_local(u1, &a) == ANET_OK, "UDP bind");
+    CHECK(anet_udp_open(&u2, ANET_AF_INET) == ANET_OK && anet_udp_send(u2, "dgram", 5, &a) == ANET_OK, "UDP send");
+    CHECK(anet_udp_recv(u1, buf, sizeof buf, &n, &peer, 1000) == ANET_OK && n == 5 && !memcmp(buf, "dgram", 5) && peer.family == 4, "UDP receive");
+    CHECK(anet_udp_recv(u1, buf, sizeof buf, &n, &peer, 50) == ANET_ERR_TIMEOUT, "UDP deadline");
+    anet_udp_close(u1), anet_udp_close(u2), u1 = u2 = 0;
+    anet_addr_parse(&a, "[::1]:0", 0);
+    if (anet_udp_open(&u1, ANET_AF_INET6) == ANET_OK && anet_udp_bind(u1, &a) == ANET_OK) { /* IPv6 where the machine has it */
+        anet_sock_local(u1, &a);
+        CHECK(anet_udp_open(&u2, ANET_AF_INET6) == ANET_OK && anet_udp_send(u2, "six", 3, &a) == ANET_OK && anet_udp_recv(u1, buf, sizeof buf, &n, &peer, 1000) == ANET_OK &&
+                  n == 3 && peer.family == 6,
+              "UDP over IPv6");
+    }
+    anet_udp_close(u1), anet_udp_close(u2);
+}
+
+static void ipc_server(void *p) {
+    anet_sock *l = (anet_sock *)p, *c = 0;
+    char buf[65536];
+    size_t n, w;
+    if (anet_ipc_accept(l, &c, 3000) != ANET_OK) return;
+    while (anet_ipc_read(c, buf, sizeof buf, &n, 3000) == ANET_OK) anet_ipc_write(c, buf, n, &w, 3000);
+    anet_ipc_close(c);
+}
+
+static void test_ipc(void) {
+    char name[200], buf[65536];
+    anet_sock *l = 0, *c = 0;
+    anet_thread *t = 0;
+    size_t n, w, got = 0;
+    uint64_t t0;
+    int rc;
+#if defined(_WIN32)
+    snprintf(name, sizeof name, "acuens-net-test-%u", (unsigned)(anet_now_ms() & 0xffffff));
+#else
+    snprintf(name, sizeof name, "%s/ipc.sock", work);
+#endif
+    CHECK(anet_ipc_listen(&l, name) == ANET_OK, "IPC listen");
+    if (!l) return;
+    {
+        anet_sock *l2 = 0;
+        CHECK(anet_ipc_listen(&l2, name) != ANET_OK, "a second listener on the same name refused");
+        anet_ipc_close(l2);
+    }
+    t0 = anet_now_ms();
+    CHECK(anet_ipc_accept(l, &c, 80) == ANET_ERR_TIMEOUT && anet_now_ms() - t0 >= 70, "IPC accept times out");
+    anet_thread_start(&t, ipc_server, l);
+    CHECK(anet_ipc_connect(&c, name, 2000) == ANET_OK, "IPC connect");
+    for (rc = ANET_OK; rc == ANET_OK && got < 200000;) { /* 20000 bytes out, their echo back, ten times */
+        size_t sent = got, back = got;
+        rc = anet_ipc_write(c, big + sent, 20000, &w, 3000);
+        while (rc == ANET_OK && back < sent + 20000 && (rc = anet_ipc_read(c, buf, sizeof buf, &n, 3000)) == ANET_OK) {
+            if (memcmp(buf, big + back, n)) rc = ANET_ERR_PROTOCOL;
+            back += n;
+        }
+        got = back;
+    }
+    CHECK(got == 200000, "IPC echo: %u bytes", (unsigned)got);
+    t0 = anet_now_ms();
+    CHECK(anet_ipc_read(c, buf, sizeof buf, &n, 100) == ANET_ERR_TIMEOUT && anet_now_ms() - t0 >= 90, "IPC read deadline");
+    CHECK(anet_ipc_read(c, buf, sizeof buf, &n, 0) == ANET_WANT_READ, "IPC read without waiting");
+    anet_ipc_close(c), c = 0;
+    anet_thread_join(t);
+    anet_ipc_close(l);
+    CHECK(anet_ipc_connect(&c, name, 200) != ANET_OK, "IPC connect after the listener closed");
+}
+
+/* ------------------------------------------------------------------ DNS over the network */
+
+static void test_dns_net(void) {
+    dnsd d;
+    anet_dns_opts o;
+    anet_addr out[64];
+    anet_dns_msg m;
+    static anet_dns_rr rr[8];
+    size_t n = 0;
+    int rc, tcp = 0;
+    anet_addr used;
+    char hosts[600];
+    static const char hosts_text[] = "# a test hosts file\r\n10.1.2.3   hostsname.test alias.test\r\n::1 six.test\n\n  # nothing\n10.9.9.9 \talias2.test # comment\n";
+    if (dnsd_start(&d)) {
+        CHECK(0, "the fake DNS server");
+        return;
+    }
+    memset(&o, 0, sizeof o);
+    o.servers = &d.addr, o.n_servers = 1, o.no_hosts = 1, o.timeout_ms = 3000;
+    rc = anet_dns_resolve("a.test", 0, out, 64, &n, &o);
+    CHECK(rc == ANET_OK && n == 2 && out[0].family == 6 && out[1].family == 4 && out[1].ip[3] == 1, "A and AAAA at once: %d, %u", rc, (unsigned)n);
+    rc = anet_dns_resolve("a.test", ANET_AF_INET, out, 64, &n, &o);
+    CHECK(rc == ANET_OK && n == 1 && out[0].family == 4, "A only");
+    rc = anet_dns_resolve("cname.test", ANET_AF_INET, out, 64, &n, &o);
+    CHECK(rc == ANET_OK && n == 1 && out[0].ip[3] == 1, "through a CNAME in the answer");
+    rc = anet_dns_resolve("chain.test", ANET_AF_INET, out, 64, &n, &o);
+    CHECK(rc == ANET_OK && n == 1 && out[0].ip[3] == 1, "a CNAME alone: asked again for its target: %d", rc);
+    rc = anet_dns_resolve("big.test", ANET_AF_INET, out, 64, &n, &o);
+    CHECK(rc == ANET_OK && n == 30 && d.tcp_queries >= 1, "TC=1: over TCP (RFC 7766): %d, %u addresses, %d TCP queries", rc, (unsigned)n, d.tcp_queries);
+    rc = anet_dns_resolve("spoof.test", ANET_AF_INET, out, 64, &n, &o);
+    CHECK(rc == ANET_OK && n == 1 && out[0].ip[3] == 99, "a reply with another id ignored: %d, last byte %u", rc, n ? out[0].ip[3] : 0);
+    CHECK(anet_dns_resolve("nx.test", 0, out, 64, &n, &o) == ANET_ERR_DNS, "NXDOMAIN");
+    CHECK(anet_dns_resolve("fail.test", 0, out, 64, &n, &o) == ANET_ERR_DNS, "SERVFAIL");
+    o.timeout_ms = 600;
+    CHECK(anet_dns_resolve("slow.test", 0, out, 64, &n, &o) == ANET_ERR_TIMEOUT, "no answer: the deadline");
+    o.timeout_ms = 3000;
+    CHECK(anet_dns_query("txt.test", ANET_DNS_TXT, &o, &m, rr, 8, &n, &used, &tcp) == ANET_OK && n == 1 && !strcmp(rr[0].txt, "v=spf1 -all") && !tcp, "TXT");
+    CHECK(anet_dns_query("_sip._tcp.srv.test", ANET_DNS_SRV, &o, &m, rr, 8, &n, &used, &tcp) == ANET_OK && n == 1 && rr[0].port == 5060, "SRV");
+    CHECK(anet_dns_query("1.2.0.192.in-addr.arpa", ANET_DNS_PTR, &o, &m, rr, 8, &n, &used, &tcp) == ANET_OK && n == 1 && !strcmp(rr[0].target, "a.test"), "PTR");
+    o.tcp = 1;
+    CHECK(anet_dns_query("a.test", ANET_DNS_A, &o, &m, rr, 8, &n, &used, &tcp) == ANET_OK && n == 1 && tcp, "TCP only");
+    o.tcp = 0;
+    CHECK(anet_dns_query("nx.test", ANET_DNS_A, &o, &m, rr, 8, &n, &used, &tcp) == ANET_ERR_DNS && m.rcode == 3, "NXDOMAIN through anet_dns_query");
+    /* no network: literals, localhost, the hosts file */
+    CHECK(anet_dns_resolve("192.0.2.5", 0, out, 64, &n, &o) == ANET_OK && n == 1 && out[0].ip[3] == 5, "an IPv4 literal");
+    CHECK(anet_dns_resolve("[2001:db8::5]", 0, out, 64, &n, &o) == ANET_OK && n == 1 && out[0].family == 6, "an IPv6 literal");
+    CHECK(anet_dns_resolve("localhost", 0, out, 64, &n, &o) == ANET_OK && n == 2 && out[0].family == 6, "localhost");
+    CHECK(anet_dns_resolve("x.localhost", ANET_AF_INET, out, 64, &n, &o) == ANET_OK && n == 1 && out[0].ip[0] == 127, "*.localhost");
+    path_of(hosts, sizeof hosts, "hosts");
+    put_file(hosts, hosts_text, sizeof hosts_text - 1);
+    o.no_hosts = 0, o.hosts_path = hosts;
+    CHECK(anet_dns_resolve("ALIAS.test.", 0, out, 64, &n, &o) == ANET_OK && n == 1 && out[0].ip[0] == 10 && out[0].ip[3] == 3, "the hosts file");
+    CHECK(anet_dns_resolve("alias2.test", 0, out, 64, &n, &o) == ANET_OK && n == 1 && out[0].ip[3] == 9, "the hosts file, a tab and a comment");
+    CHECK(anet_dns_resolve("six.test", ANET_AF_INET6, out, 64, &n, &o) == ANET_OK && n == 1 && out[0].family == 6, "the hosts file, IPv6");
+    CHECK(anet_dns_resolve("bad name", 0, out, 64, &n, &o) != ANET_OK, "a name with a space");
+    dnsd_stop(&d);
+}
+
+/* ------------------------------------------------------------------ HTTP over the network */
+
+static int get(anet_client *c, const char *url, anet_resp *r, int version) {
+    anet_req q;
+    memset(&q, 0, sizeof q);
+    q.url = url, q.http_version = version, q.timeout_ms = 10000;
+    return anet_client_do(c, &q, r);
+}
+
+typedef struct pump_src {
+    size_t left;
+} pump_src;
+
+static int body_src(void *ctx, void *buf, size_t cap, size_t *n) {
+    pump_src *p = (pump_src *)ctx;
+    *n = p->left < cap ? p->left : cap;
+    if (*n > 7777) *n = 7777;
+    memcpy(buf, big + (300000 - p->left), *n);
+    p->left -= *n;
+    return 0;
+}
+
+static int sse_count;
+static int sse_seen(void *ctx, const anet_sse_event *ev) {
+    (void)ctx;
+    if ((sse_count == 0 && !strcmp(ev->data, "line 1\nmore 1")) || (sse_count == 1 && !strcmp(ev->type, "special")) || (sse_count == 2 && !strcmp(ev->id, "3")))
+        sse_count++;
+    return 0;
+}
+
+static void test_http_net(void) {
+    anet_server *s = start_server(1, 0, 0, 0), *s2 = start_server(0, 0, 0, 0);
+    anet_client *c = 0;
+    anet_client_opts co;
+    anet_resp r, rs[16];
+    anet_req q[16];
+    char url[300], base[64], base2[64], fdir[600], fpath[700];
+    int rc, i, errs[16];
+    if (!s || !s2) {
+        CHECK(0, "the test servers");
+        anet_server_free(s), anet_server_free(s2);
+        return;
+    }
+    snprintf(base, sizeof base, "http://127.0.0.1:%u", port_of(s));
+    snprintf(base2, sizeof base2, "http://127.0.0.1:%u", port_of(s2));
+    memset(&co, 0, sizeof co);
+    anet_client_new(&c, &co);
+    /* keep-alive and the pool */
+    snprintf(url, sizeof url, "%s/hello", base);
+    rc = get(c, url, &r, 1);
+    CHECK(rc == ANET_OK && r.status == 200 && r.body_len == 11 && !memcmp(r.body, "hello world", 11) && !r.reused && r.http_version == 11, "GET: %d", rc);
+    anet_resp_free(&r);
+    rc = get(c, url, &r, 1);
+    CHECK(rc == ANET_OK && r.reused && anet_client_pooled(c) == 1, "the pooled connection reused: %d reused %d", rc, r.reused);
+    anet_resp_free(&r);
+    /* chunked, gzip, a bomb */
+    snprintf(url, sizeof url, "%s/chunked", base);
+    rc = get(c, url, &r, 1);
+    CHECK(rc == ANET_OK && r.body_len == 100012 && !memcmp(r.body, "part1-part2-", 12) && !memcmp(r.body + 12, big, 100000) &&
+              anet_resp_header(&r, "transfer-encoding") && !strcmp(anet_resp_header(&r, "transfer-encoding"), "chunked"),
+          "chunked: %d, %u bytes", rc, (unsigned)r.body_len);
+    anet_resp_free(&r);
+    snprintf(url, sizeof url, "%s/gzip", base);
+    rc = get(c, url, &r, 1);
+    {
+        static uint8_t text[4096];
+        size_t tl = unhex(TEXT_HEX, text);
+        CHECK(rc == ANET_OK && r.body_len == tl && !memcmp(r.body, text, tl) && r.wire_bytes == gzlen, "gzip decoded: %d, %u bytes from %llu", rc, (unsigned)r.body_len,
+              (unsigned long long)r.wire_bytes);
+    }
+    anet_resp_free(&r);
+    {
+        anet_client *small = 0;
+        anet_client_opts so;
+        memset(&so, 0, sizeof so);
+        so.max_body = 100000;
+        anet_client_new(&small, &so);
+        snprintf(url, sizeof url, "%s/bomb", base);
+        rc = get(small, url, &r, 1);
+        CHECK(rc == ANET_ERR_LIMIT, "a decompression bomb stopped at max_body: %d", rc);
+        if (!rc) anet_resp_free(&r);
+        snprintf(url, sizeof url, "%s/big", base);
+        rc = get(small, url, &r, 1);
+        CHECK(rc == ANET_ERR_LIMIT, "a body over max_body: %d", rc);
+        if (!rc) anet_resp_free(&r);
+        anet_client_free(small);
+    }
+    /* SSE over HTTP/1.1 chunked and over h2c */
+    for (i = 1; i <= 2; i++) {
+        memset(&q[0], 0, sizeof q[0]);
+        snprintf(url, sizeof url, "%s/sse", base);
+        q[0].url = url, q[0].on_sse = sse_seen, q[0].http_version = i;
+        sse_count = 0;
+        rc = anet_client_do(c, &q[0], &r);
+        CHECK(rc == ANET_OK && sse_count == 3, "SSE over HTTP/%d: %d, %d events", i, rc, sse_count);
+        if (!rc) anet_resp_free(&r);
+    }
+    /* POST bodies: whole, streamed with a length, streamed chunked, over h2c */
+    for (i = 0; i < 4; i++) {
+        pump_src src;
+        memset(&q[0], 0, sizeof q[0]);
+        snprintf(url, sizeof url, "%s/echo", base);
+        q[0].url = url, q[0].method = "POST", q[0].http_version = i == 3 ? 2 : 1;
+        src.left = 300000;
+        if (i == 0 || i == 3) q[0].body = big, q[0].body_len = 300000;
+        else q[0].body_read = body_src, q[0].ctx = &src, q[0].body_size = i == 1 ? 300000 : -1;
+        memset(&HS, 0, sizeof HS);
+        rc = anet_client_do(c, &q[0], &r);
+        CHECK(rc == ANET_OK && HS.body_len == 300000 && HS.body_crc == anet_crc32(0, big, 300000) && !strcmp(HS.method, "POST"), "POST %d: %d, %u bytes", i, rc,
+              (unsigned)HS.body_len);
+        if (!rc) anet_resp_free(&r);
+    }
+    /* redirects: method rules, a cross-origin hop drops credentials, the limit */
+    {
+        static const int codes[5] = {301, 302, 303, 307, 308};
+        static const char *const want[5] = {"GET", "GET", "GET", "POST", "POST"};
+        anet_header h[3];
+        h[0].name = "Authorization", h[0].value = "Bearer secret";
+        h[1].name = "Cookie", h[1].value = "s=1";
+        h[2].name = "X-Keep", h[2].value = "kept";
+        for (i = 0; i < 5; i++) {
+            memset(&q[0], 0, sizeof q[0]);
+            snprintf(url, sizeof url, "%s/redirect?%d:/echo", base, codes[i]);
+            q[0].url = url, q[0].method = "POST", q[0].body = "abc", q[0].body_len = 3, q[0].follow = 3, q[0].headers = h, q[0].n_headers = 3;
+            memset(&HS, 0, sizeof HS);
+            rc = anet_client_do(c, &q[0], &r);
+            CHECK(rc == ANET_OK && r.status == 200 && r.redirects == 1 && !strcmp(HS.method, want[i]) && HS.body_len == (i < 3 ? 0u : 3u) &&
+                      !strcmp(HS.auth, "Bearer secret"),
+                  "%d: %d, method %s, body %u", codes[i], rc, HS.method, (unsigned)HS.body_len);
+            if (!rc) anet_resp_free(&r);
+        }
+        memset(&q[0], 0, sizeof q[0]);
+        snprintf(url, sizeof url, "%s/redirect?302:%s/echo", base, base2);
+        q[0].url = url, q[0].follow = 2, q[0].headers = h, q[0].n_headers = 3;
+        memset(&HS, 0, sizeof HS);
+        rc = anet_client_do(c, &q[0], &r);
+        CHECK(rc == ANET_OK && !HS.auth[0] && !HS.cookie[0] && !strcmp(HS.keep, "kept") && r.url && !strcmp(r.url + strlen(r.url) - 5, "/echo"),
+              "a cross-origin redirect drops Authorization and Cookie: %d [%s] [%s] [%s]", rc, HS.auth, HS.cookie, HS.keep);
+        if (!rc) anet_resp_free(&r);
+        snprintf(url, sizeof url, "%s/redirect?302:/redirect?302:/echo", base);
+        q[0].url = url, q[0].follow = 1, q[0].headers = 0, q[0].n_headers = 0;
+        rc = anet_client_do(c, &q[0], &r);
+        CHECK(rc == ANET_ERR_REDIRECT, "too many redirects: %d", rc);
+        if (!rc) anet_resp_free(&r);
+        q[0].follow = 0;
+        rc = anet_client_do(c, &q[0], &r);
+        CHECK(rc == ANET_OK && r.status == 302 && anet_resp_header(&r, "location"), "no following: the 302 itself");
+        if (!rc) anet_resp_free(&r);
+    }
+    /* files: ranges and escapes */
+    path_of(fdir, sizeof fdir, "files");
+    MKDIR(fdir);
+    snprintf(fpath, sizeof fpath, "%s/a.txt", fdir);
+    put_file(fpath, "0123456789abcdefghij", 20);
+    snprintf(fpath, sizeof fpath, "%s/index.html", fdir);
+    put_file(fpath, "<p>index</p>", 12);
+    {
+        static const struct {
+            const char *path, *range;
+            int status;
+            const char *body;
+        } f[] = {{"/files/a.txt", 0, 200, "0123456789abcdefghij"},
+                 {"/files/a.txt", "bytes=10-14", 206, "abcde"},
+                 {"/files/a.txt", "bytes=15-", 206, "fghij"},
+                 {"/files/a.txt", "bytes=-3", 206, "hij"},
+                 {"/files/a.txt", "bytes=30-40", 416, ""},
+                 {"/files/a.txt", "bytes=1-2,4-5", 200, "0123456789abcdefghij"},
+                 {"/files/", 0, 200, "<p>index</p>"},
+                 {"/files/../test_net.c", 0, 403, 0},
+                 {"/files/%2e%2e/hosts", 0, 403, 0},
+                 {"/files/..%2fhosts", 0, 403, 0},
+                 {"/files/a.txt%00.png", 0, 400, 0},
+                 {"/files/missing.txt", 0, 404, 0},
+                 {"/files/.%2E/hosts", 0, 403, 0}};
+        size_t k;
+        for (k = 0; k < sizeof f / sizeof *f; k++) {
+            anet_header h[1];
+            memset(&q[0], 0, sizeof q[0]);
+            snprintf(url, sizeof url, "%s%s", base, f[k].path);
+            h[0].name = "Range", h[0].value = f[k].range;
+            q[0].url = url, q[0].headers = h, q[0].n_headers = f[k].range ? 1 : 0;
+            rc = anet_client_do(c, &q[0], &r);
+            CHECK(rc == ANET_OK && r.status == f[k].status && (!f[k].body || (r.body_len == strlen(f[k].body) && !memcmp(r.body, f[k].body, r.body_len))),
+                  "file %s %s: %d, status %d", f[k].path, f[k].range ? f[k].range : "", rc, r.status);
+            if (!rc) anet_resp_free(&r);
+        }
+    }
+    /* HTTP/2 with prior knowledge: 16 streams at once */
+    for (i = 0; i < 16; i++) {
+        memset(&q[i], 0, sizeof q[i]);
+        q[i].url = url, q[i].http_version = 2;
+    }
+    snprintf(url, sizeof url, "%s/chunked", base);
+    rc = anet_client_do_many(c, q, rs, 16, errs);
+    {
+        int okn = 0;
+        for (i = 0; i < 16; i++) {
+            okn += !errs[i] && rs[i].status == 200 && rs[i].http_version == 20 && rs[i].body_len == 100012 && !memcmp(rs[i].body + 12, big, 100000);
+            anet_resp_free(&rs[i]);
+        }
+        CHECK(rc == ANET_OK && okn == 16, "16 h2c streams on one connection: %d, %d whole", rc, okn);
+    }
+    anet_client_free(c);
+    anet_server_free(s), anet_server_free(s2);
+}
+
+/* the client against scripted servers: smuggling-shaped responses, the retry */
+static void test_http_script(void) {
+    static const struct {
+        const char *resp;
+        int want;
+        const char *what;
+    } cases[] = {{"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", ANET_ERR_HTTP, "CL + TE"},
+                 {"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nok", ANET_ERR_HTTP, "conflicting CL"},
+                 {"HTTP/1.1 200 OK\nContent-Length: 2\n\nok", ANET_ERR_HTTP, "bare LF"},
+                 {"HTTP/1.1 200 OK\r\nX: a\r\n b\r\nContent-Length: 2\r\n\r\nok", ANET_ERR_HTTP, "obs-fold"},
+                 {"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort", ANET_ERR_HTTP, "a body shorter than its length"},
+                 {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab", ANET_ERR_HTTP, "a chunked body cut short"},
+                 {"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\n\r\nxxxx", ANET_ERR_DECOMPRESS, "corrupt gzip"},
+                 {"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", ANET_OK, "100 Continue skipped"},
+                 {"HTTP/1.0 200 OK\r\n\r\nto the end", ANET_OK, "a body to the close"}};
+    size_t k;
+    anet_client *c = 0;
+    anet_client_opts co;
+    anet_resp r;
+    char url[100];
+    int rc;
+    memset(&co, 0, sizeof co);
+    for (k = 0; k < sizeof cases / sizeof *cases; k++) {
+        script s;
+        memset(&s, 0, sizeof s);
+        s.resp[0] = cases[k].resp, s.n = 1;
+        snprintf(url, sizeof url, "http://127.0.0.1:%u/", script_start(&s));
+        anet_client_new(&c, &co);
+        rc = get(c, url, &r, 1);
+        CHECK(rc == cases[k].want, "%s: %d, want %d", cases[k].what, rc, cases[k].want);
+        if (!rc) anet_resp_free(&r);
+        anet_client_free(c);
+        script_stop(&s);
+    }
+    { /* the pooled connection dies with the second request: sent again on a new one */
+        script s;
+        memset(&s, 0, sizeof s);
+        s.resp[0] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", s.resp[1] = 0, s.resp[2] = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok2", s.n = 3;
+        snprintf(url, sizeof url, "http://127.0.0.1:%u/", script_start(&s));
+        anet_client_new(&c, &co);
+        rc = get(c, url, &r, 1);
+        if (!rc) anet_resp_free(&r);
+        rc = get(c, url, &r, 1);
+        CHECK(rc == ANET_OK && r.retried && r.body_len == 3, "an idempotent request retried once: %d retried %d", rc, r.retried);
+        if (!rc) anet_resp_free(&r);
+        anet_client_free(c);
+        script_stop(&s);
+    }
+}
+
+/* raw requests to the server: smuggling shapes get 400 and the connection closes */
+static void test_server_guards(void) {
+    static const struct {
+        const char *req;
+        const char *want;
+    } cases[] = {{"POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "HTTP/1.1 400"},
+                 {"POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab", "HTTP/1.1 400"},
+                 {"GET /hello HTTP/1.1\r\nHost: a\nX: y\r\n\r\n", "HTTP/1.1 400"},
+                 {"GET /hello HTTP/1.1\r\nHost: a\r\nX: y\r\n z\r\n\r\n", "HTTP/1.1 400"},
+                 {"GET /hello HTTP/1.1\r\nHost : a\r\n\r\n", "HTTP/1.1 400"},
+                 {"GET /hello HTTP/1.1\r\n\r\n", "HTTP/1.1 400"},
+                 {"POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n", "HTTP/1.1 400"},
+                 {"GET /hello HTTP/1.1\r\nHost: a\r\n\r\nGET /hello HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", "HTTP/1.1 200 OK"},
+                 {"POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\n\r\n", "POST 3"},
+                 {"GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\r\n", "HTTP/1.1 400"}};
+    anet_server *s = start_server(0, 0, 0, 0);
+    size_t k;
+    anet_addr a;
+    if (!s) return;
+    anet_server_addr(s, &a);
+    for (k = 0; k < sizeof cases / sizeof *cases; k++) {
+        anet_sock *c = 0;
+        char buf[2048];
+        size_t n, w, got = 0;
+        int rc = anet_tcp_connect(&c, &a, 2000), closed = 0;
+        if (!rc) anet_tcp_write(c, cases[k].req, strlen(cases[k].req), &w, 2000);
+        while (!rc && got < sizeof buf - 1) {
+            rc = anet_tcp_read(c, buf + got, sizeof buf - 1 - got, &n, 3000);
+            if (rc == ANET_CLOSED) closed = 1;
+            if (rc) break;
+            got += n;
+        }
+        buf[got] = 0;
+        CHECK((closed || k == 9) && strstr(buf, cases[k].want), "raw request %u: [%.40s] closed %d", (unsigned)k, buf, closed); /* a bad upgrade: 400, kept */
+        anet_tcp_close(c);
+    }
+    anet_server_free(s);
+}
+
+static void test_ws_net(int tls) {
+    anet_server *s;
+    anet_ws_opts o;
+    anet_ws *w = 0;
+    char url[100];
+    const uint8_t *d;
+    size_t n;
+    int op, rc;
+    memset(&o, 0, sizeof o);
+#ifndef ANET_NO_TLS
+    s = start_server(0, tls ? P.leaf : 0, tls ? P.key : 0, 0);
+    o.tls.ca_pem = P.root, o.tls.ca_len = strlen(P.root), o.tls.no_system_roots = 1;
+#else
+    s = start_server(0, 0, 0, 0);
+#endif
+    if (!s) return;
+    snprintf(url, sizeof url, "%s://localhost:%u/ws", tls ? "wss" : "ws", port_of(s));
+    rc = anet_ws_connect(&w, url, &o);
+    CHECK(rc == ANET_OK, "WebSocket connect (%s): %d", tls ? "wss" : "ws", rc);
+    if (!rc) {
+        CHECK(anet_ws_send(w, ANET_WS_TEXT, "h\xc3\xa9llo", 6) == ANET_OK && anet_ws_recv(w, &op, &d, &n, 3000) == ANET_OK && op == ANET_WS_TEXT && n == 6 &&
+                  !memcmp(d, "h\xc3\xa9llo", 6),
+              "text echo");
+        CHECK(anet_ws_send(w, ANET_WS_BINARY, big, 100000) == ANET_OK && anet_ws_recv(w, &op, &d, &n, 3000) == ANET_OK && op == ANET_WS_BINARY && n == 100000 &&
+                  !memcmp(d, big, 100000),
+              "binary echo of 100000 bytes");
+        CHECK(anet_ws_ping(w, "p", 1) == ANET_OK && anet_ws_send(w, ANET_WS_TEXT, "\xff", 1) == ANET_ERR_ARG, "ping; non-UTF-8 text refused");
+        CHECK(anet_ws_close(w, 1000, "done") == ANET_OK && anet_ws_close_code(w) == 1000, "closing handshake: %d", anet_ws_close_code(w));
+        CHECK(anet_ws_recv(w, &op, &d, &n, 100) == ANET_CLOSED, "closed");
+        anet_ws_free(w);
+    }
+    anet_server_free(s);
+}
+
+static void test_proxy_net(void) {
+    anet_server *s = start_server(0, 0, 0, 0);
+    proxyd hp, sp;
+    anet_proxy px;
+    anet_client *c = 0;
+    anet_client_opts co;
+    anet_resp r;
+    anet_sock *t = 0;
+    char url[200], purl[200];
+    int rc, k;
+    if (!s) return;
+    for (k = 0; k < 4; k++) { /* HTTP CONNECT (plain URLs go absolute-form; https:// tunnels), SOCKS5 and SOCKS5h, with credentials */
+        int socks = k >= 2;
+        uint16_t pp = proxy_start(socks ? &sp : &hp, socks, 1);
+        snprintf(purl, sizeof purl, "%s://user:pass@127.0.0.1:%u", k == 3 ? "socks5h" : socks ? "socks5" : "http", pp);
+        CHECK(anet_proxy_parse(&px, purl) == ANET_OK && !strcmp(px.user, "user") && px.port == pp, "proxy URL %s", purl);
+        if (k == 1) { /* the tunnel itself */
+            rc = anet_proxy_connect(&t, &px, "127.0.0.1", port_of(s), 3000);
+            CHECK(rc == ANET_OK && hp.tunnels == 1, "CONNECT tunnel: %d", rc);
+            anet_sock_close(t), t = 0;
+        } else {
+            memset(&co, 0, sizeof co);
+            co.proxy = &px;
+            anet_client_new(&c, &co);
+            snprintf(url, sizeof url, "http://%s:%u/hello", k == 3 ? "localhost" : "127.0.0.1", port_of(s));
+            rc = get(c, url, &r, 1);
+            CHECK(rc == ANET_OK && r.status == 200 && r.body_len == 11, "GET through %s: %d", purl, rc);
+            if (!rc) anet_resp_free(&r);
+            anet_client_free(c);
+        }
+        snprintf(purl, sizeof purl, "%s://user:wrong@127.0.0.1:%u", socks ? "socks5" : "http", pp);
+        anet_proxy_parse(&px, purl);
+        CHECK(anet_proxy_connect(&t, &px, "127.0.0.1", port_of(s), 3000) == ANET_ERR_PROXY, "wrong credentials refused (%s)", socks ? "SOCKS5" : "CONNECT");
+        CHECK(anet_proxy_connect(&t, &px, "127.0.0.1\r\nX: y", 80, 3000) == ANET_ERR_ARG, "CR LF in the target refused");
+        proxy_stop(socks ? &sp : &hp);
+    }
+    CHECK(anet_proxy_parse(&px, "ftp://h:1") != ANET_OK && anet_proxy_parse(&px, "http://h/x") != ANET_OK, "bad proxy URLs");
+    CHECK(anet_proxy_parse(&px, "socks5://h") == ANET_OK && px.port == 1080 && px.type == ANET_PROXY_SOCKS5, "the default port");
+    CHECK(anet_proxy_from_env(&px, "http", "127.0.0.1") == ANET_CLOSED && anet_proxy_from_env(&px, "http", "localhost") == ANET_CLOSED, "loopback never proxied");
+    anet_server_free(s);
+}
+
+#ifndef ANET_NO_TLS
+static void test_tls_net(void) {
+    anet_server *s = start_server(1, P.leaf, P.key, 0), *ex = start_server(0, P.expired, P.key, 0);
+    anet_client *c = 0;
+    anet_client_opts co;
+    anet_resp r;
+    char url[200];
+    int rc, v;
+    if (!s || !ex) {
+        CHECK(0, "the TLS servers");
+        anet_server_free(s), anet_server_free(ex);
+        return;
+    }
+    memset(&co, 0, sizeof co);
+    co.tls.ca_pem = P.root, co.tls.ca_len = strlen(P.root), co.tls.no_system_roots = 1;
+    anet_client_new(&c, &co);
+    for (v = 0; v <= 2; v++) {
+        snprintf(url, sizeof url, "https://localhost:%u/hello", port_of(s));
+        rc = get(c, url, &r, v);
+        CHECK(rc == ANET_OK && r.status == 200 && r.tls_group == 0x11EC && !strcmp(r.alpn, v == 1 ? "http/1.1" : "h2") && r.http_version == (v == 1 ? 11 : 20),
+              "HTTPS version %d: %d, group %04x, ALPN %s", v, rc, r.tls_group, r.alpn);
+        if (!rc) anet_resp_free(&r);
+    }
+    snprintf(url, sizeof url, "https://127.0.0.1:%u/big", port_of(s));
+    rc = get(c, url, &r, 2);
+    CHECK(rc == ANET_OK && r.body_len == sizeof big && !memcmp(r.body, big, sizeof big), "1 MiB over h2 and TLS by IP address: %d", rc);
+    if (!rc) anet_resp_free(&r);
+    anet_client_free(c);
+    /* refusals: another name, an expired leaf, an untrusted root */
+    co.tls.server_name = "wrong.test";
+    anet_client_new(&c, &co);
+    snprintf(url, sizeof url, "https://localhost:%u/hello", port_of(s));
+    CHECK(get(c, url, &r, 0) == ANET_ERR_TLS, "a name the certificate does not hold");
+    anet_client_free(c);
+    co.tls.server_name = 0;
+    anet_client_new(&c, &co);
+    snprintf(url, sizeof url, "https://localhost:%u/hello", port_of(ex));
+    CHECK(get(c, url, &r, 0) == ANET_ERR_TLS, "an expired certificate");
+    anet_client_free(c);
+    co.tls.ca_pem = P.other, co.tls.ca_len = strlen(P.other);
+    anet_client_new(&c, &co);
+    snprintf(url, sizeof url, "https://localhost:%u/hello", port_of(s));
+    CHECK(get(c, url, &r, 0) == ANET_ERR_TLS, "an untrusted root");
+    anet_client_free(c);
+    co.tls.insecure = 1;
+    anet_client_new(&c, &co);
+    rc = get(c, url, &r, 0);
+    CHECK(rc == ANET_OK && r.status == 200, "insecure: no check at all");
+    if (!rc) anet_resp_free(&r);
+    anet_client_free(c);
+    anet_server_free(s), anet_server_free(ex);
+    test_ws_net(1);
+}
+#endif
+
+static void test_ipc_http(void) {
+    char name[200], url[64];
+    anet_server *s;
+    anet_client *c = 0;
+    anet_client_opts co;
+    anet_resp r;
+    int rc;
+#if defined(_WIN32)
+    snprintf(name, sizeof name, "acuens-net-http-%u", (unsigned)(anet_now_ms() & 0xffffff));
+#else
+    snprintf(name, sizeof name, "%s/http.sock", work);
+#endif
+    if (!(s = start_server(0, 0, 0, name))) {
+        CHECK(0, "an HTTP server on IPC");
+        return;
+    }
+    memset(&co, 0, sizeof co);
+    co.ipc_path = name;
+    anet_client_new(&c, &co);
+    snprintf(url, sizeof url, "http://localhost/hello");
+    rc = get(c, url, &r, 1);
+    CHECK(rc == ANET_OK && r.status == 200 && r.body_len == 11, "HTTP/1.1 over local IPC: %d", rc);
+    if (!rc) anet_resp_free(&r);
+    rc = get(c, url, &r, 1);
+    CHECK(rc == ANET_OK && r.reused, "keep-alive over local IPC: %d", rc);
+    if (!rc) anet_resp_free(&r);
+    anet_client_free(c);
+    anet_server_free(s);
+}
+
+/* ------------------------------------------------------------------ allocation failures */
+
+typedef int (*scen_fn)(void);
+
+static void settle(long base) {
+    int i;
+    for (i = 0; i < 100 && live() != base; i++) anet_sleep_ms(10);
+}
+
+static long run_oom(const char *what, scen_fn fn, long max) {
+    long k, base = live();
+    int rc = ANET_ERR_NOMEM;
+    for (k = 0; k < max; k++) {
+        long before, s0 = seq;
+        inject(k);
+        rc = fn();
+        anet_mutex_lock(mu);
+        before = calls;
+        anet_mutex_unlock(mu);
+        inject(-1);
+        settle(base);
+        CHECK(live() == base, "%s: leaked %ld blocks at failure %ld (rc %d)", what, live() - base, k, rc);
+        if (live() != base && getenv("LEAKDBG")) show_live(s0);
+        if (rc == ANET_OK && before <= k) break; /* no allocation failed: done */
+    }
+    CHECK(rc == ANET_OK, "%s: never completed (%d)", what, rc);
+    return k;
+}
+
+static int s_inflate(void) {
+    static uint8_t in[2048];
+    uint8_t *out;
+    size_t len, n = unhex(GZ_DYN, in);
+    int rc = anet_inflate_buf(ANET_INFLATE_GZIP, in, n, 1 << 20, &out, &len);
+    if (!rc) anet_free(out);
+    return rc;
+}
+
+static int s_hpack(void) {
+    static const anet_header h[3] = {{":status", "200"}, {"x-a", "1"}, {"set-cookie", "abc"}};
+    anet_hpack *e = 0, *d = 0;
+    uint8_t b[256];
+    char store[512];
+    anet_header got[4];
+    size_t len, c;
+    int rc = anet_hpack_new(&e, 256);
+    if (!rc) rc = anet_hpack_new(&d, 256);
+    if (!rc) rc = anet_hpack_encode(e, h, 3, 1, b, sizeof b, &len);
+    if (!rc) rc = anet_hpack_decode(d, b, len, got, 4, &c, store, sizeof store);
+    anet_hpack_free(e), anet_hpack_free(d);
+    return rc;
+}
+
+static int s_h2(void) {
+    hpeer c, s;
+    anet_header h[4];
+    uint32_t id;
+    int rc;
+    memset(&c, 0, sizeof c), memset(&s, 0, sizeof s);
+    s.server = 1, s.body_len = 1000;
+    if ((rc = anet_h2_new(&c.h, 0, 0, hp_cb, &c)) != 0) return rc;
+    if ((rc = anet_h2_new(&s.h, 1, 0, hp_cb, &s)) != 0) {
+        anet_h2_free(c.h);
+        return rc;
+    }
+    req_headers(h, "/");
+    rc = anet_h2_request(c.h, h, 4, 1, &id);
+    if (!rc && hp_pump(&c, &s, 1 << 20) < 0) rc = ANET_ERR_H2;
+    if (!rc && (c.got[id / 2] != 1000 || c.ends != 1)) rc = ANET_ERR_H2;
+    hp_free(&c, &s);
+    return rc;
+}
+
+static int s_sse(void) {
+    sse_log l;
+    return sse_run("data: a\ndata: b\nid: 1\n\nevent: x\ndata: c\n\n", 40, 3, &l, 0);
+}
+
+static int s_ws(void) {
+    static uint8_t f[300];
+    anet_ws_msg m;
+    int count, code;
+    size_t n = frame_of(f, 0, ANET_WS_TEXT, 1, "abc", 3);
+    n += frame_of(f + n, 1, ANET_WS_CONT, 1, big, 200);
+    return ws_run(1, f, n, 0, &m, &count, &code) == ANET_OK && count == 1 ? ANET_OK : ANET_ERR_NOMEM;
+}
+
+static anet_server *oom_srv;
+static dnsd oom_dns;
+
+static int s_client(int version) {
+    anet_client *c = 0;
+    anet_client_opts co;
+    anet_resp r;
+    char url[80];
+    int rc;
+    memset(&co, 0, sizeof co);
+    snprintf(url, sizeof url, "http://127.0.0.1:%u/chunked", port_of(oom_srv));
+    if ((rc = anet_client_new(&c, &co)) != 0) return rc;
+    rc = get(c, url, &r, version);
+    if (!rc && r.status == 200 && r.body_len != 100012) printf("FAIL a cut body taken as whole: %u bytes\n", (unsigned)r.body_len), fails++;
+    if (!rc) anet_resp_free(&r);
+    anet_client_free(c);
+    return rc;
+}
+
+static int s_client_h1(void) { return s_client(1); }
+static int s_client_h2(void) { return s_client(2); }
+
+static int s_dns(void) {
+    anet_dns_opts o;
+    anet_addr out[8];
+    size_t n;
+    memset(&o, 0, sizeof o);
+    o.servers = &oom_dns.addr, o.n_servers = 1, o.no_hosts = 1, o.timeout_ms = 2000;
+    return anet_dns_resolve("big.test", ANET_AF_INET, out, 8, &n, &o);
+}
+
+static int s_ws_net(void) {
+    anet_ws_opts o;
+    anet_ws *w = 0;
+    char url[80];
+    const uint8_t *d;
+    size_t n;
+    int op, rc;
+    memset(&o, 0, sizeof o);
+    snprintf(url, sizeof url, "ws://127.0.0.1:%u/ws", port_of(oom_srv));
+    if ((rc = anet_ws_connect(&w, url, &o)) != 0) return rc;
+    rc = anet_ws_send(w, ANET_WS_TEXT, "x", 1);
+    if (!rc) rc = anet_ws_recv(w, &op, &d, &n, 2000);
+    if (!rc) anet_ws_close(w, 1000, 0);
+    anet_ws_free(w);
+    return rc;
+}
+
+static void test_oom(void) {
+    long total = 0;
+    total += run_oom("inflate", s_inflate, 100);
+    total += run_oom("HPACK", s_hpack, 100);
+    total += run_oom("HTTP/2 sessions", s_h2, 400);
+    total += run_oom("SSE", s_sse, 100);
+    total += run_oom("WebSocket frames", s_ws, 100);
+    oom_srv = start_server(1, 0, 0, 0);
+    if (oom_srv && dnsd_start(&oom_dns) == 0) {
+        total += run_oom("HTTP/1.1 client and server", s_client_h1, 600);
+        total += run_oom("HTTP/2 client and server", s_client_h2, 600);
+        total += run_oom("WebSocket client and server", s_ws_net, 600);
+        total += run_oom("DNS resolver (UDP, then TCP)", s_dns, 300);
+        dnsd_stop(&oom_dns);
+    } else {
+        CHECK(0, "the servers for allocation failures");
+    }
+    anet_server_free(oom_srv);
+    printf("allocation failures: %ld injected over %ld runs (inflate, HPACK, HTTP/2, SSE, WebSocket, client and server over HTTP/1.1, HTTP/2 and "
+           "WebSocket, the DNS resolver); 0 crashes, 0 leaks\n",
+           injected, total);
+}
+
+/* ------------------------------------------------------------------ mutation fuzzing */
+
+static size_t mutate(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
+    size_t m = n < cap ? n : cap, k, ops = 1 + rnd() % 4;
+    memcpy(out, in, m);
+    for (k = 0; k < ops; k++) {
+        size_t at = m ? rnd() % m : 0;
+        switch (rnd() % 6) {
+        case 0:
+            if (m) out[at] ^= (uint8_t)(1u << (rnd() % 8));
+            break;
+        case 1:
+            if (m) out[at] = (uint8_t)rnd();
+            break;
+        case 2:
+            if (m < cap) memmove(out + at + 1, out + at, m - at), out[at] = (uint8_t)rnd(), m++;
+            break;
+        case 3:
+            if (m) memmove(out + at, out + at + 1, m - at - 1), m--;
+            break;
+        case 4: m = at; break;
+        default:
+            if (m && m + 16 < cap) {
+                size_t from = rnd() % m, len = 1 + rnd() % 16;
+                if (from + len > m) len = m - from;
+                memmove(out + at + len, out + at, m - at);
+                memcpy(out + at, out + from + (from >= at ? len : 0), len);
+                m += len;
+            }
+            break;
+        }
+    }
+    return m;
+}
+
+static int fz_h2_cb(void *ctx, const anet_h2_event *ev) {
+    (void)ctx;
+    (void)ev;
+    return 0;
+}
+
+static void test_fuzz(long iters) {
+    static uint8_t base[16384], m[20000];
+    static char text[20000];
+    static anet_dns_rr rr[8];
+    long i, okn[8] = {0, 0, 0, 0, 0, 0, 0, 0}, a0 = live();
+    size_t bn;
+    /* URLs */
+    for (i = 0; i < iters; i++) {
+        static const char *const seeds[] = {"https://user:pw@[2001:db8::1]:8443/a/b/../c?x=%41#f", "http://example.com:80/p;q?r", "ws://h/../..//x", "../g?y#s"};
+        anet_url u;
+        const char *s = seeds[i % 4];
+        size_t n = mutate((const uint8_t *)s, strlen(s), (uint8_t *)text, 400);
+        text[n] = 0;
+        okn[0] += anet_url_parse(&u, text) == ANET_OK;
+        anet_url_resolve((char *)m, 600, "http://a/b/c/d;p?q", text);
+    }
+    /* DNS replies */
+    {
+        anet_dns_rr in[4];
+        in[0] = mk_rr("svc.test", ANET_DNS_CNAME, "a.test"), in[1] = mk_rr("a.test", ANET_DNS_A, "192.0.2.7"), in[2] = mk_rr("svc.test", ANET_DNS_TXT, "hello");
+        in[3] = mk_rr("svc.test", ANET_DNS_SRV, "a.test");
+        anet_dns_encode_reply(base, sizeof base, &bn, 7, "svc.test", ANET_DNS_CNAME, 0, 0, in, 4);
+    }
+    for (i = 0; i < iters; i++) {
+        anet_dns_msg dm;
+        size_t k, n = mutate(base, bn, m, 600);
+        okn[1] += anet_dns_decode(m, n, &dm, rr, 8, &k) == ANET_OK;
+    }
+    /* inflate */
+    for (i = 0; i < iters; i++) {
+        const char *src = i % 3 == 0 ? GZ_DYN : i % 3 == 1 ? ZL_TEXT : GZ_FLAGS;
+        uint8_t *out;
+        size_t len, n = unhex(src, base);
+        n = mutate(base, n, m, sizeof m);
+        if (anet_inflate_buf(ANET_INFLATE_AUTO, m, n, 1 << 20, &out, &len) == ANET_OK) okn[2]++, anet_free(out);
+    }
+    /* HTTP/1.1 heads and chunked bodies */
+    {
+        static const char seed[] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nX-A: 1\r\n\r\n4;e=1\r\nabcd\r\n0\r\nT: 1\r\n\r\n";
+        for (i = 0; i < iters; i++) {
+            anet_header hs[16];
+            anet_h1_head hd;
+            size_t n = mutate((const uint8_t *)seed, sizeof seed - 1, (uint8_t *)text, 1000), len;
+            text[n] = 0;
+            if (anet_h1_head_end((uint8_t *)text, n, &len) > 0) {
+                int kind;
+                uint64_t cl;
+                memcpy(m, text, n);
+                if (anet_h1_parse(&hd, (char *)m, len, i & 1, hs, 16) == ANET_OK && anet_h1_framing(&hd, "GET", &kind, &cl) == ANET_OK) {
+                    anet_chunked c;
+                    size_t off = len;
+                    const uint8_t *d;
+                    size_t used, dl;
+                    int r;
+                    okn[3]++;
+                    memset(&c, 0, sizeof c);
+                    do r = anet_chunked_step(&c, (const uint8_t *)text + off, n - off, &used, &d, &dl), off += used;
+                    while (r == ANET_OK && used && off < n);
+                }
+            }
+        }
+    }
+    /* HPACK blocks */
+    for (i = 0; i < iters; i++) {
+        static const char *const seeds[] = {"828684418cf1e3c2e5f23a6ba0ab90f4ff", "488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3",
+                                            "3fe11f82", "400a637573746f6d2d6b65790d637573746f6d2d686561646572"};
+        anet_hpack *d = 0;
+        anet_header hs[16];
+        size_t c, n = unhex(seeds[i % 4], base);
+        n = mutate(base, n, m, 300);
+        anet_hpack_new(&d, 256);
+        okn[4] += anet_hpack_decode(d, m, n, hs, 16, &c, text, 4096) == ANET_OK;
+        anet_hpack_free(d);
+    }
+    /* HTTP/2: a client's bytes into a server session */
+    {
+        anet_header h[5];
+        raw_start();
+        req_headers(h, "/fuzz");
+        h[4].name = "content-length", h[4].value = "3";
+        raw_headers(1, 4, h, 5);
+        raw_frame(0, 1, 1, "abc", 3);
+        raw_frame(8, 0, 0, "\x00\x00\x10\x00", 4);
+        raw_frame(6, 0, 0, "12345678", 8);
+        raw_frame(2, 0, 3, "\x00\x00\x00\x01\x10", 5);
+        raw_headers(3, 5, h, 4);
+        raw_frame(3, 0, 3, "\x00\x00\x00\x08", 4);
+        raw_frame(7, 0, 0, "\x00\x00\x00\x03\x00\x00\x00\x00", 8);
+        memcpy(base, raw.p, raw.n), bn = raw.n;
+        anet_buf_free(&raw), anet_hpack_free(renc), renc = 0;
+    }
+    for (i = 0; i < iters; i++) {
+        anet_h2 *h = 0;
+        size_t n = mutate(base, bn, m, sizeof m), off = 0;
+        int rc = ANET_OK;
+        anet_h2_new(&h, 1, 0, fz_h2_cb, 0);
+        while (rc == ANET_OK && off < n) { /* in random pieces */
+            size_t k = 1 + rnd() % 64;
+            if (k > n - off) k = n - off;
+            rc = anet_h2_recv(h, m + off, k);
+            off += k;
+        }
+        okn[5] += rc == ANET_OK;
+        anet_h2_free(h);
+    }
+    /* SSE */
+    for (i = 0; i < iters; i++) {
+        static const char seed[] = "\xEF\xBB\xBF" "event: a\r\ndata: x\r\ndata\r\nid: 3\r\nretry: 10\r\n\r\n: c\ndata: y\n\n";
+        sse_log l;
+        size_t n = mutate((const uint8_t *)seed, sizeof seed - 1, (uint8_t *)text, 400);
+        okn[6] += sse_run(text, n, 1 + rnd() % 8, &l, 64) == ANET_OK;
+    }
+    /* WebSocket frames */
+    bn = frame_of(base, 0, ANET_WS_TEXT, 1, "Hel", 3);
+    bn += frame_of(base + bn, 1, ANET_WS_PING, 1, "p", 1);
+    bn += frame_of(base + bn, 1, ANET_WS_CONT, 1, "lo \xe4\xb8\xad", 6);
+    bn += frame_of(base + bn, 1, ANET_WS_CLOSE, 1, "\x03\xe8" "bye", 5);
+    for (i = 0; i < iters; i++) {
+        anet_ws_msg wm;
+        int count, code;
+        size_t n = mutate(base, bn, m, 400);
+        okn[7] += ws_run(1, m, n, 1000, &wm, &count, &code) >= 0;
+    }
+    CHECK(live() == a0, "fuzz leaked %ld blocks", live() - a0);
+    printf("fuzz: %ld mutations each: URL %ld parsed, DNS %ld decoded, inflate %ld whole, HTTP/1.1 %ld heads, HPACK %ld blocks, HTTP/2 %ld sessions, SSE %ld "
+           "streams, WebSocket %ld frame runs accepted; 0 crashes, 0 leaks\n",
+           iters, okn[0], okn[1], okn[2], okn[3], okn[4], okn[5], okn[6], okn[7]);
+}
+
+/* ------------------------------------------------------------------ main */
+
+int main(int argc, char **argv) {
+    long fuzz = 5000;
+    int i, quick = 0;
+    setvbuf(stdout, NULL, _IONBF, 0);
+    snprintf(work, sizeof work, "build/test-work");
+    for (i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--fuzz") && i + 1 < argc) fuzz = atol(argv[++i]);
+        else if (!strcmp(argv[i], "--work") && i + 1 < argc) snprintf(work, sizeof work, "%s", argv[++i]);
+        else if (!strcmp(argv[i], "--quick")) quick = 1;
+#ifndef ANET_NO_TLS
+        else if (!strcmp(argv[i], "--write-pki") && i + 1 < argc) return write_pki(argv[++i]);
+#endif
+    }
+    MKDIR(work);
+    if (anet_mutex_new(&mu) != ANET_OK || anet_init() != ANET_OK) return 2;
+    anet_set_allocator(t_alloc, t_free, 0);
+    for (i = 0; i < (int)sizeof big; i++) big[i] = (uint8_t)(i * 2654435761u >> 13);
+    for (i = 0; i < 4000; i++) big2[i] = (uint8_t)i;
+    gzlen = unhex(GZ_DYN, gzbody);
+    {
+        /* /bomb: a small gzip stream (fixed Huffman, one literal then matches) that inflates far past max_body */
+        static const uint8_t head[10] = {0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff};
+        uint32_t bb = 0;
+        int bc = 0;
+        size_t o = 10, k;
+        memcpy(big2, head, 10);
+        bb |= 3u << bc, bc += 3;
+        bb |= 0x0cu << bc, bc += 8;
+        for (k = 0; k < 2400; k++) {
+            while (bc >= 8) big2[o++] = (uint8_t)bb, bb >>= 8, bc -= 8;
+            bb |= 0xa3u << bc, bc += 8;
+            while (bc >= 8) big2[o++] = (uint8_t)bb, bb >>= 8, bc -= 8;
+            bc += 5;
+        }
+        while (bc > 0) big2[o++] = (uint8_t)bb, bb >>= 8, bc -= 8;
+        memset(big2 + o, 0, 8);
+    }
+    test_addr();
+    test_url();
+    test_dns_codec();
+    if (getenv("LEAKDBG")) printf("after test_dns_codec: %ld live\n", live());
+    test_inflate();
+    if (getenv("LEAKDBG")) printf("after test_inflate: %ld live\n", live());
+    test_hpack();
+    if (getenv("LEAKDBG")) printf("after test_hpack: %ld live\n", live());
+    test_h2();
+    if (getenv("LEAKDBG")) printf("after test_h2: %ld live\n", live());
+    test_http1();
+    test_sse();
+    test_ws();
+    printf("vectors and negative cases: %d checks, %d failures\n", checks, fails);
+#ifndef ANET_NO_TLS
+    pki_make();
+#endif
+    test_transport();
+    if (getenv("LEAKDBG")) printf("after test_transport: %ld live\n", live());
+    test_ipc();
+    if (getenv("LEAKDBG")) printf("after test_ipc: %ld live\n", live());
+    test_dns_net();
+    if (getenv("LEAKDBG")) printf("after test_dns_net: %ld live\n", live());
+    test_http_net();
+    if (getenv("LEAKDBG")) printf("after test_http_net: %ld live\n", live());
+    test_http_script();
+    if (getenv("LEAKDBG")) printf("after test_http_script: %ld live\n", live());
+    test_server_guards();
+    if (getenv("LEAKDBG")) printf("after test_server_guards: %ld live\n", live());
+    test_ws_net(0);
+    if (getenv("LEAKDBG")) printf("after test_ws_net: %ld live\n", live());
+    test_proxy_net();
+    if (getenv("LEAKDBG")) printf("after test_proxy_net: %ld live\n", live());
+    test_ipc_http();
+    if (getenv("LEAKDBG")) printf("after test_ipc_http: %ld live\n", live());
+#ifndef ANET_NO_TLS
+    test_tls_net();
+    if (getenv("LEAKDBG")) printf("after test_tls_net: %ld live\n", live());
+#endif
+    printf("network on 127.0.0.1 (TCP, Happy Eyeballs, UDP, IPC, DNS, HTTP/1.1, HTTP/2, SSE, WebSocket, proxies%s): %d checks, %d failures\n",
+           anet_has_tls() ? ", TLS 1.3" : "", checks, fails);
+    if (!quick) test_oom();
+    test_fuzz(quick ? fuzz / 10 : fuzz);
+    anet_set_allocator(0, 0, 0);
+    CHECK(n_alloc == n_free, "leaked %ld blocks over the run", n_alloc - n_free);
+    anet_cleanup();
+    anet_mutex_free(mu);
+    printf("test_net (%s): %d checks, %d failures; %ld allocations, all freed\n", anet_has_tls() ? "with TLS" : "-DANET_NO_TLS", checks, fails, n_alloc);
+    return fails ? 1 : 0;
+}
