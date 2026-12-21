@@ -462,6 +462,8 @@ typedef struct h2s {
     anet_buf trailers; /* "name\0value\0" pairs to send after q */
     size_t n_trailers;
     struct h2s *next;
+    int head_req;      /* client: a HEAD request, its response has no body */
+    uint64_t want, rx; /* content-length + 1 (0: none or no body) and the DATA bytes received */
 } h2s;
 
 struct anet_h2 {
@@ -732,7 +734,7 @@ int anet_h2_request(anet_h2 *h, const anet_header *hs, size_t n, int end_stream,
     *id = h->next_id;
     h->next_id += 2;
     if ((rc = send_block(h, *id, hs, n, end_stream)) != 0) return rc;
-    s->local_done = end_stream;
+    s->local_done = end_stream, s->head_req = !strcmp(anet_header_list_get(hs, n, ":method"), "HEAD");
     return ANET_OK;
 }
 
@@ -869,6 +871,16 @@ static int window_update(anet_h2 *h, uint32_t id, uint32_t inc) {
 
 static int peer_initiated(const anet_h2 *h, uint32_t id) { return (id & 1) == (h->server ? 1u : 0u); }
 
+/* RFC 9113 8.1.1: content-length well formed, and with a body the DATA add up to it; 1 when malformed */
+static int body_len(h2s *s, const anet_header *hs, size_t n, int no_body) {
+    uint64_t cl = 0;
+    int r = anet_content_length(hs, n, &cl);
+    s->want = r > 0 && !no_body ? cl + 1 : 0;
+    return r < 0;
+}
+
+static int short_body(const h2s *s) { return s->want && s->rx + 1 != s->want; }
+
 /* an id that was never opened */
 static int idle(const anet_h2 *h, uint32_t id) { return peer_initiated(h, id) ? id > h->last_peer : id >= h->next_id; }
 
@@ -883,33 +895,19 @@ static int on_headers_block(anet_h2 *h) {
     if (rc == ANET_ERR_LIMIT) return conn_error(h, E_CALM, "header list too large");
     if (rc) return conn_error(h, E_COMPRESSION, "HPACK");
     s = find(h, id);
-    if (h->server) {
-        if (!s) {
-            if (!peer_initiated(h, id) || id <= h->last_peer) return conn_error(h, E_PROTOCOL, "bad stream id");
-            h->last_peer = id;
-            if (h->goaway_sent) return ANET_OK; /* after GOAWAY: new streams ignored */
-            if (h->active >= h->local.max_concurrent_streams) return stream_error(h, id, E_REFUSED);
-            if (bad || !check_fields(h->hs, n, 0)) {
-                if (!stream_new(h, id)) return ANET_ERR_NOMEM;
-                return stream_error(h, id, E_PROTOCOL);
-            }
-            if (!(s = stream_new(h, id))) return ANET_ERR_NOMEM;
-            s->remote_done = end;
-            return emit(h, ANET_H2_HEADERS, id, end, h->hs, n, 0, 0, 0);
-        }
-        if (s->remote_done) return stream_error(h, id, E_CLOSED);
-        if (!end || bad || !check_fields(h->hs, n, 2)) return stream_error(h, id, E_PROTOCOL); /* trailers end the stream */
-        s->remote_done = 1;
-        rc = emit(h, ANET_H2_HEADERS, id, 1, h->hs, n, 0, 0, 0);
-        maybe_close(h, id);
-        return rc;
-    }
-    if (!s) {
+    if (h->server && !s) { /* a request */
+        if (!peer_initiated(h, id) || id <= h->last_peer) return conn_error(h, E_PROTOCOL, "bad stream id");
+        h->last_peer = id;
+        if (h->goaway_sent) return ANET_OK; /* after GOAWAY: new streams ignored */
+        if (h->active >= h->local.max_concurrent_streams) return stream_error(h, id, E_REFUSED);
+        if (!(s = stream_new(h, id))) return ANET_ERR_NOMEM;
+        if (bad || !check_fields(h->hs, n, 0) || body_len(s, h->hs, n, 0)) return stream_error(h, id, E_PROTOCOL);
+    } else if (!s) {
         if (idle(h, id) || peer_initiated(h, id)) return conn_error(h, E_PROTOCOL, "idle stream");
         return stream_error(h, id, E_CLOSED);
-    }
-    if (s->remote_done) return stream_error(h, id, E_CLOSED);
-    if (!s->head_got) {
+    } else if (s->remote_done) {
+        return stream_error(h, id, E_CLOSED);
+    } else if (!h->server && !s->head_got) {
         if (bad || !check_fields(h->hs, n, 1)) return stream_error(h, id, E_PROTOCOL);
         {
             const char *st = anet_header_list_get(h->hs, n, ":status");
@@ -917,11 +915,13 @@ static int on_headers_block(anet_h2 *h) {
                 if (end || !strcmp(st, "101")) return stream_error(h, id, E_PROTOCOL);
                 return ANET_OK;
             }
+            if (body_len(s, h->hs, n, s->head_req || !strcmp(st, "204") || !strcmp(st, "304"))) return stream_error(h, id, E_PROTOCOL);
         }
         s->head_got = 1;
-    } else if (!end || bad || !check_fields(h->hs, n, 2)) {
+    } else if (!end || bad || !check_fields(h->hs, n, 2)) { /* trailers end the stream */
         return stream_error(h, id, E_PROTOCOL);
     }
+    if (end && short_body(s)) return stream_error(h, id, E_PROTOCOL); /* the body ends short of its content-length */
     s->remote_done = end;
     rc = emit(h, ANET_H2_HEADERS, id, end, h->hs, n, 0, 0, 0);
     if (end) maybe_close(h, id);
@@ -955,6 +955,8 @@ static int on_frame(anet_h2 *h, int type, int flags, uint32_t id, const uint8_t 
         if ((int64_t)total > s->rwin) return stream_error(h, id, E_FLOW);
         s->rwin -= (int64_t)total;
         s->consumed += (uint32_t)total;
+        s->rx += len;
+        if ((s->want && s->rx >= s->want) || ((flags & FL_END_STREAM) && short_body(s))) return stream_error(h, id, E_PROTOCOL); /* past or short of it */
         if (flags & FL_END_STREAM) s->remote_done = 1;
         if (len && (rc = emit(h, ANET_H2_DATA, id, (flags & FL_END_STREAM) != 0, 0, 0, p, len, 0)) != 0) return rc;
         if (!len && (flags & FL_END_STREAM) && (rc = emit(h, ANET_H2_DATA, id, 1, 0, 0, p, 0, 0)) != 0) return rc;

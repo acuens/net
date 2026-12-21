@@ -329,7 +329,8 @@ static void test_url(void) {
         {"http:g", "http:g"}};
     static const char *const bad[] = {"http://a b/", "http://host/\x01", "http://host/\r\nX: y", "http://host/%zz", "http://host/%4", "http://ho^st/",
                                       "http://a@b@c/", "http://[::1/", "http://[1.2.3.4]/", "http://host:99999/", "http://host:12a/", "noscheme",
-                                      "://x", "1http://x", "http://h/\x7f", "http://h/a\tb", "http://[fe80::1%251]/"};
+                                      "://x", "1http://x", "http://h/\x7f", "http://h/a\tb", "http://[fe80::1%251]/",
+                                      "http://:8080/a", "ws://:9000/", "https://:8443/", "wss://:1/", "http:///a"};
     char out[600];
     anet_url *u = (anet_url *)malloc(sizeof *u);
     size_t i, n;
@@ -923,6 +924,62 @@ static void test_h2(void) {
             anet_h2_free(s.h);
         }
     }
+    /* RFC 9113 8.1.1: content-length well formed, and the DATA add up to it (HEAD, 204 and 304 have no body) */
+    {
+        static const struct {
+            const char *method, *status, *cl1, *cl2;
+            size_t data;
+            int whole;
+        } rs[] = {{"GET", "200", "4", 0, 4, 1},   {"GET", "200", 0, 0, 4, 1},     {"GET", "200", "abc", 0, 4, 0}, {"GET", "200", "", 0, 4, 0},
+                  {"GET", "200", "4", "5", 4, 0}, {"GET", "200", "4", "4", 4, 1}, {"GET", "200", "10", 0, 4, 0},  {"GET", "200", "2", 0, 4, 0},
+                  {"GET", "200", "10", 0, 0, 0},  {"HEAD", "200", "10", 0, 0, 1}, {"GET", "204", "10", 0, 0, 1},  {"GET", "304", "10", 0, 0, 1},
+                  {"HEAD", "200", "x", 0, 0, 0}};
+        size_t k, nh;
+        for (k = 0; k < sizeof rs / sizeof *rs; k++) { /* a client answered with frames of our making */
+            anet_header rh[3];
+            memset(&c, 0, sizeof c);
+            anet_h2_new(&c.h, 0, 0, hp_cb, &c);
+            req_headers(h, "/");
+            h[0].value = rs[k].method;
+            anet_h2_request(c.h, h, 4, 1, &id);
+            raw.n = 0;
+            anet_hpack_free(renc), renc = 0;
+            anet_hpack_new(&renc, 4096);
+            raw_frame(4, 0, 0, 0, 0);
+            nh = 0;
+            rh[nh].name = ":status", rh[nh++].value = rs[k].status;
+            if (rs[k].cl1) rh[nh].name = "content-length", rh[nh++].value = rs[k].cl1;
+            if (rs[k].cl2) rh[nh].name = "content-length", rh[nh++].value = rs[k].cl2;
+            raw_headers(id, rs[k].data ? 4 : 5, rh, nh);
+            if (rs[k].data) raw_frame(0, 1, id, big, rs[k].data);
+            rc = anet_h2_recv(c.h, raw.p, raw.n);
+            CHECK(rc == ANET_OK && (rs[k].whole ? c.ends == 1 && !c.resets : !c.ends && c.resets == 1 && c.last_code == 1),
+                  "%s answered %s, content-length %s%s%s, %u DATA bytes: %s (rc %d, ends %d, resets %d)", rs[k].method, rs[k].status,
+                  rs[k].cl1 ? rs[k].cl1 : "none", rs[k].cl2 ? " and " : "", rs[k].cl2 ? rs[k].cl2 : "", (unsigned)rs[k].data,
+                  rs[k].whole ? "whole" : "a stream error", rc, c.ends, c.resets);
+            anet_h2_free(c.h);
+        }
+    }
+    {
+        static const struct {
+            const char *cl;
+            size_t data;
+            int end_on_headers, ok;
+        } qs[] = {{"3", 3, 0, 1}, {"abc", 0, 1, 0}, {"5", 3, 0, 0}, {"3", 5, 0, 0}, {"5", 0, 1, 0}, {"0", 0, 1, 1}, {"3, 3", 3, 0, 1}, {"3,", 3, 0, 0}};
+        size_t k;
+        for (k = 0; k < sizeof qs / sizeof *qs; k++) { /* a server fed requests of our making */
+            raw_start();
+            req_headers(h, "/u");
+            h[0].value = "POST", h[4].name = "content-length", h[4].value = qs[k].cl;
+            raw_headers(1, qs[k].end_on_headers ? 5 : 4, h, 5);
+            if (!qs[k].end_on_headers) raw_frame(0, 1, 1, big, qs[k].data);
+            rc = raw_run(&s);
+            CHECK(rc == ANET_OK && (qs[k].ok ? !s.resets && s.heads == 1 : s.resets == 1 && anet_h2_active(s.h) == 0), /* taken: delivered, answer queued */
+                  "a request with content-length %s and %u DATA bytes: %s (rc %d, resets %d)", qs[k].cl, (unsigned)qs[k].data, qs[k].ok ? "taken" : "refused",
+                  rc, s.resets);
+            anet_h2_free(s.h);
+        }
+    }
     /* connection errors: rapid reset, CONTINUATION flood, windows, frames */
     raw_start();
     for (i = 0; i < 250; i++) {
@@ -1083,6 +1140,19 @@ static void test_http1(void) {
     CHECK(framing("HTTP/1.1 204 No Content\r\nContent-Length: 9\r\n\r\n", 0, "GET", &kind, &len) == ANET_OK && kind == ANET_BODY_NONE, "204");
     CHECK(framing("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n", 0, "HEAD", &kind, &len) == ANET_OK && kind == ANET_BODY_NONE, "HEAD");
     CHECK(framing("GET / HTTP/1.1\r\nHost: a\r\n\r\n", 1, 0, &kind, &len) == ANET_OK && kind == ANET_BODY_NONE, "a request without a body");
+    { /* a Content-Length element is never empty; an empty one still counts, so chunked never wins past it */
+        static const char *const bad_cl[] = {"", "   ", " ,5", " 5,", " 5,,5", " 5, ,5", " ,"};
+        char t[160];
+        size_t k;
+        for (k = 0; k < sizeof bad_cl / sizeof *bad_cl; k++) {
+            snprintf(t, sizeof t, "HTTP/1.1 200 OK\r\nContent-Length:%s\r\n\r\n", bad_cl[k]);
+            CHECK(framing(t, 0, "GET", &kind, &len) == ANET_ERR_HTTP, "Content-Length [%s] refused", bad_cl[k]);
+            snprintf(t, sizeof t, "POST / HTTP/1.1\r\nContent-Length:%s\r\nTransfer-Encoding: chunked\r\n\r\n", bad_cl[k]);
+            CHECK(framing(t, 1, 0, &kind, &len) == ANET_ERR_HTTP, "Content-Length [%s] with chunked refused", bad_cl[k]);
+        }
+        CHECK(framing("HTTP/1.1 200 OK\r\nContent-Length: 5 , 5\r\n\r\n", 0, "GET", &kind, &len) == ANET_OK && kind == ANET_BODY_LENGTH && len == 5,
+              "a list of one length, with spaces");
+    }
     /* chunked: any split */
     for (step = 1; step <= 64; step *= 4) {
         CHECK(chunked("5;ext=1;b=\"q\"\r\nhello\r\nA\r\n0123456789\r\n0\r\nX-Trailer: 1\r\n\r\n", out, sizeof out, &n, step) == ANET_OK && n == 15 &&
@@ -2035,6 +2105,14 @@ static void test_dns_net(void) {
     CHECK(rc == ANET_OK && n == 2 && out[0].family == 6 && out[1].family == 4 && out[1].ip[3] == 1, "A and AAAA at once: %d, %u", rc, (unsigned)n);
     rc = anet_dns_resolve("a.test", ANET_AF_INET, out, 64, &n, &o);
     CHECK(rc == ANET_OK && n == 1 && out[0].family == 4, "A only");
+    { /* an IPv4 server whose ip[4..15] hold junk (an embedder's struct on the stack): its replies still count */
+        anet_addr junk = d.addr;
+        memset(junk.ip + 4, 0xa5, sizeof junk.ip - 4);
+        o.servers = &junk;
+        rc = anet_dns_resolve("a.test", ANET_AF_INET, out, 64, &n, &o);
+        CHECK(rc == ANET_OK && n == 1 && out[0].family == 4, "an IPv4 server with junk past its 4 bytes: %d", rc);
+        o.servers = &d.addr;
+    }
     rc = anet_dns_resolve("cname.test", ANET_AF_INET, out, 64, &n, &o);
     CHECK(rc == ANET_OK && n == 1 && out[0].ip[3] == 1, "through a CNAME in the answer");
     rc = anet_dns_resolve("chain.test", ANET_AF_INET, out, 64, &n, &o);
@@ -2383,6 +2461,11 @@ static void test_server_guards(void) {
                  {"POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n", "HTTP/1.1 400"},
                  {"GET /hello HTTP/1.1\r\nHost: a\r\n\r\nGET /hello HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", "HTTP/1.1 200 OK"},
                  {"POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\n\r\n", "POST 3"},
+                 {"POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length:\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "HTTP/1.1 400"},
+                 {"POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length:\r\n\r\n", "HTTP/1.1 400"},
+                 {"POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length:   \r\n\r\n", "HTTP/1.1 400"},
+                 {"POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 5,\r\n\r\nabcde", "HTTP/1.1 400"},
+                 {"POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: ,5\r\n\r\nabcde", "HTTP/1.1 400"},
                  {"GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\r\n", "HTTP/1.1 400"}};
     anet_server *s = start_server(0, 0, 0, 0);
     size_t k;
@@ -2402,7 +2485,8 @@ static void test_server_guards(void) {
             got += n;
         }
         buf[got] = 0;
-        CHECK((closed || k == 9) && strstr(buf, cases[k].want), "raw request %u: [%.40s] closed %d", (unsigned)k, buf, closed); /* a bad upgrade: 400, kept */
+        CHECK((closed || k == sizeof cases / sizeof *cases - 1) && strstr(buf, cases[k].want), "raw request %u: [%.40s] closed %d", (unsigned)k, buf,
+              closed); /* the last, a bad upgrade: 400, kept */
         anet_tcp_close(c);
     }
     anet_server_free(s);
@@ -2509,6 +2593,61 @@ static void test_proxy_net(void) {
 }
 
 #ifndef ANET_NO_TLS
+/* a TLS server of one connection that answers with a body to the close, with close_notify or without */
+typedef struct tlsd {
+    anet_sock *l;
+    anet_tls_ctx *x;
+    int notify;
+    anet_thread *t;
+} tlsd;
+
+static const char tlsd_body[] = "the body runs to the close";
+
+static int td_out(anet_sock *s, anet_tls *t) {
+    const uint8_t *p;
+    size_t n, w;
+    while (anet_tls_out_buf(t, &p, &n) == ANET_OK && n) {
+        if (anet_tcp_write(s, p, n, &w, 3000) != ANET_OK) return -1;
+        anet_tls_out_commit(t, w);
+    }
+    return 0;
+}
+
+static int td_in(anet_sock *s, anet_tls *t) {
+    uint8_t *p;
+    size_t cap, n;
+    if (anet_tls_in_buf(t, &p, &cap) != ANET_OK || !cap || anet_tcp_read(s, p, cap, &n, 3000) != ANET_OK) return -1;
+    return anet_tls_in_commit(t, n) < 0 ? -1 : 0;
+}
+
+static void tlsd_main(void *arg) {
+    tlsd *d = (tlsd *)arg;
+    anet_sock *c = 0;
+    anet_tls *t = 0;
+    char buf[2048];
+    size_t got = 0, n, taken;
+    int st;
+    if (anet_tcp_accept(d->l, &c, 0, 5000) != ANET_OK || anet_tls_new(&t, d->x, 0, 0) != ANET_OK) goto out;
+    while ((st = anet_tls_step(t)) != ANET_OK)
+        if (st < 0 || td_out(c, t) || (st == ANET_WANT_READ && td_in(c, t))) goto out;
+    if (td_out(c, t)) goto out;
+    for (buf[0] = 0; !strstr(buf, "\r\n\r\n");) { /* the request head */
+        st = anet_tls_read(t, buf + got, sizeof buf - 1 - got, &n);
+        if (st == ANET_OK) {
+            got += n, buf[got] = 0;
+            continue;
+        }
+        if (st != ANET_WANT_READ || got >= sizeof buf - 1 || td_out(c, t) || td_in(c, t)) goto out;
+    }
+    snprintf(buf, sizeof buf, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n%s", tlsd_body);
+    anet_tls_write(t, buf, strlen(buf), &taken);
+    if (d->notify) anet_tls_close(t);
+    td_out(c, t);
+out:
+    anet_tls_free(t);
+    anet_tcp_close(c);
+}
+
 static void test_tls_net(void) {
     anet_server *s = start_server(1, P.leaf, P.key, 0), *ex = start_server(0, P.expired, P.key, 0);
     anet_client *c = 0;
@@ -2558,6 +2697,44 @@ static void test_tls_net(void) {
     CHECK(rc == ANET_OK && r.status == 200, "insecure: no check at all");
     if (!rc) anet_resp_free(&r);
     anet_client_free(c);
+    co.tls.insecure = 0, co.tls.ca_pem = P.root, co.tls.ca_len = strlen(P.root);
+    anet_client_new(&c, &co);
+    for (v = 0; v < 2; v++) { /* RFC 8446 6.1: a body to the close is whole only after close_notify; a bare TCP close truncates */
+        tlsd d;
+        anet_addr a;
+        memset(&d, 0, sizeof d);
+        d.notify = !v;
+        anet_addr_parse(&a, "127.0.0.1:0", 0);
+        if (anet_tls_ctx_server(&d.x, P.leaf, strlen(P.leaf), P.key, strlen(P.key), 0) || anet_tcp_listen(&d.l, &a, 4) || anet_sock_local(d.l, &a)) {
+            CHECK(0, "a TLS server of our making");
+        } else {
+            anet_thread_start(&d.t, tlsd_main, &d);
+            snprintf(url, sizeof url, "https://127.0.0.1:%u/", (unsigned)a.port);
+            rc = get(c, url, &r, 1);
+            if (v) CHECK(rc == ANET_ERR_TLS, "a body to the close cut by a bare TCP close: ANET_ERR_TLS, not ANET_OK: %d", rc);
+            else CHECK(rc == ANET_OK && r.status == 200 && r.body_len == strlen(tlsd_body) && !memcmp(r.body, tlsd_body, r.body_len),
+                       "a body to the close ended by close_notify: %d", rc);
+            if (!rc) anet_resp_free(&r);
+            anet_thread_join(d.t);
+        }
+        anet_tcp_close(d.l), anet_tls_ctx_free(d.x);
+    }
+    anet_client_free(c);
+    { /* the server's graceful close: close_notify after "Connection: close", so reading on ends in ANET_CLOSED, not ANET_ERR_TLS */
+        static const char rq[] = "GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        anet_tls_ctx *cx = 0;
+        anet_conn cn;
+        char why[200];
+        uint64_t dl = anet_deadline(5000);
+        memset(&cn, 0, sizeof cn);
+        rc = anet_tls_ctx_client(&cx, &co.tls, ANET_ALPN_H1);
+        if (!rc) rc = anet_conn_open(&cn, "127.0.0.1", port_of(s), 0, 0, 0, cx, "localhost", ANET_ALPN_H1, dl, why, sizeof why);
+        if (!rc) rc = anet_conn_write(&cn, rq, sizeof rq - 1, dl);
+        while (!rc) rc = anet_conn_fill(&cn, dl);
+        CHECK(rc == ANET_CLOSED && cn.rlen >= 11 && !memcmp(cn.rb + cn.rlen - 11, "hello world", 11), "anet_server ends TLS with close_notify: %d", rc);
+        anet_conn_close(&cn);
+        anet_tls_ctx_free(cx);
+    }
     anet_server_free(s), anet_server_free(ex);
     test_ws_net(1);
 }

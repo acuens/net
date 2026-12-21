@@ -127,7 +127,7 @@ int anet_conn_fill(anet_conn *c, uint64_t deadline) {
             if (rc != ANET_WANT_READ) return rc;
             if ((rc = tls_out(c, deadline)) != 0) return rc; /* a KeyUpdate answer, a ticket ack */
             if ((rc = tls_in(c, deadline)) != 0) {
-                if (rc == ANET_CLOSED) c->eof = 1;
+                if (rc == ANET_CLOSED) c->eof = 1, rc = ANET_ERR_TLS; /* TCP closed without close_notify: truncated (RFC 8446 6.1) */
                 return rc;
             }
         }

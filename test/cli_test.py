@@ -423,6 +423,10 @@ def main():
     j = jrun(["req", "POST", sbase + "/echo", "--data", "abc", "-H", "X-T: 1", "--json"], 0, "serve /echo", "req")
     echo = json.loads(j.get("body", "{}"))
     check(echo.get("method") == "POST" and echo.get("body_length") == 3 and ["x-t", "1"] in echo.get("headers", []), "echo %r" % echo)
+    bpath = os.path.join(w, "bytes.bin")
+    for nb, want in ((1000, 1000), (16 << 20, 16 << 20), ((16 << 20) + 1, 0), (1 << 30, 0)):  # serve: /bytes up to 16 MiB, past it nothing
+        j = jrun(["get", sbase + "/bytes?n=%d" % nb, "--out", bpath, "--json"], 0, "serve /bytes?n=%d" % nb, "get")
+        check(j.get("status") == 200 and j.get("bytes") == want and os.path.getsize(bpath) == want, "serve /bytes?n=%d: %r bytes" % (nb, j.get("bytes")))
     j = jrun(["ws", "ws://127.0.0.1:%d/ws" % port, "--send", "\u4f60\u597d", "--json"], 0, "ws echo", "ws")
     check(j.get("received") == "\u4f60\u597d" and j.get("received_type") == "text" and j.get("close_code") == 1000, "ws %r" % j)
     rc, out, err = run(["ws", "ws://127.0.0.1:%d/ws" % port, "--send", "plain"])

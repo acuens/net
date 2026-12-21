@@ -165,7 +165,7 @@ int anet_url_parse(anet_url *u, const char *s) {
             if (!anet_digits(colon + 1, (size_t)(e - colon - 1), 65535, &v)) return ANET_ERR_ARG;
             u->port = (uint16_t)v, u->has_port = 1;
         }
-        if (!u->host[0] && (u->port == 80 || u->port == 443) && default_port(u->scheme)) return ANET_ERR_ARG; /* http needs a host */
+        if (!u->host[0] && default_port(u->scheme)) return ANET_ERR_ARG; /* http, https, ws, wss need a host, with a port or without */
     }
     if (p.path.n && (rc = put_enc(u->path, sizeof u->path, p.path.p, p.path.n)) != 0) return rc;
     if (p.query.has) {

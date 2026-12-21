@@ -89,32 +89,35 @@ int anet_h1_parse(anet_h1_head *hd, char *text, size_t len, int request, anet_he
 
 static int is_method(const char *m, const char *x) { return m && !strcmp(m, x); }
 
+int anet_content_length(const anet_header *h, size_t n, uint64_t *cl) {
+    size_t i;
+    int have = 0;
+    for (i = 0; i < n; i++) {
+        const char *v = h[i].value, *e;
+        if (strcmp(h[i].name, "content-length")) continue;
+        for (;; v = e + 1) { /* each element of the list: a number, the same every time */
+            uint64_t x;
+            size_t k;
+            while (*v == ' ' || *v == '\t') v++;
+            for (e = v; *e && *e != ','; e++) {}
+            for (k = (size_t)(e - v); k && (v[k - 1] == ' ' || v[k - 1] == '\t'); k--) {}
+            if (!anet_digits(v, k, (uint64_t)1 << 62, &x) || (have && x != *cl)) return ANET_ERR_HTTP;
+            *cl = x, have = 1;
+            if (!*e) break;
+        }
+    }
+    return have;
+}
+
 int anet_h1_framing(const anet_h1_head *hd, const char *req_method, int *kind, uint64_t *len) {
     size_t i, nte = 0;
-    int have_cl = 0;
+    int have_cl;
     uint64_t cl = 0;
     const char *te = 0;
     *kind = ANET_BODY_NONE, *len = 0;
-    for (i = 0; i < hd->n; i++) {
+    for (i = 0; i < hd->n; i++)
         if (!strcmp(hd->h[i].name, "transfer-encoding")) te = hd->h[i].value, nte++;
-        else if (!strcmp(hd->h[i].name, "content-length")) {
-            const char *v = hd->h[i].value;
-            while (*v) { /* "5", "5, 5": every value the same */
-                const char *e = v;
-                uint64_t x;
-                while (*e && *e != ',') e++;
-                {
-                    size_t n = (size_t)(e - v);
-                    while (n && (v[n - 1] == ' ' || v[n - 1] == '\t')) n--;
-                    if (!anet_digits(v, n, (uint64_t)1 << 62, &x)) return ANET_ERR_HTTP;
-                }
-                if (have_cl && x != cl) return ANET_ERR_HTTP; /* conflicting lengths */
-                cl = x, have_cl = 1;
-                v = *e ? e + 1 : e;
-                while (*v == ' ' || *v == '\t') v++;
-            }
-        }
-    }
+    if ((have_cl = anet_content_length(hd->h, hd->n, &cl)) < 0) return have_cl; /* an empty length counts: never TE past it */
     if (!hd->request) {
         if (is_method(req_method, "HEAD") || hd->status < 200 || hd->status == 204 || hd->status == 304) return ANET_OK;
         if (is_method(req_method, "CONNECT") && hd->status < 300) return ANET_OK;

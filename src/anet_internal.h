@@ -185,6 +185,9 @@ int anet_h1_parse(anet_h1_head *hd, char *text, size_t len, int request, anet_he
 /* how the body is framed; ANET_ERR_HTTP for Transfer-Encoding with Content-Length, conflicting
    lengths, codings other than chunked */
 int anet_h1_framing(const anet_h1_head *hd, const char *req_method, int *kind, uint64_t *len);
+/* every content-length field (lower-case names): 1 with *cl, 0 none, ANET_ERR_HTTP for an empty,
+   non-numeric or differing value ("5, 5" is one length; "", ",5", "5," and "5,,5" are not) */
+int anet_content_length(const anet_header *h, size_t n, uint64_t *cl);
 int anet_h1_keep_alive(const anet_h1_head *hd);
 
 typedef struct anet_chunked {

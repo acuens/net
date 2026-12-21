@@ -60,7 +60,7 @@ acuens-net --selftest --json                                      # run this fir
 - `ws`: `url`, `sent`, `received`, `received_type` (`"text"`, `"binary"`), `close_code`.
 - `serve`: runs until Ctrl+C, SIGTERM or `--max-requests`, then prints `listening`, `tls`, `http2`,
   `served`. Routes: `/` a banner, `/echo` the request as JSON (`method`, `target`, `http_version`,
-  `tls`, `headers`, `body_length`, `body_crc32`), `/bytes?n=N` N pattern bytes, `/sse?n=N` with
+  `tls`, `headers`, `body_length`, `body_crc32`), `/bytes?n=N` N pattern bytes (N up to 16 MiB), `/sse?n=N` with
   `--sse-demo`, `/ws` with `--echo-ws`, files under `--dir` (Range, HEAD, index.html, no `..`).
 - `loopback`: `transport`, `endpoint`, `tls_group`, `tls_cipher`, `http_version`, `alpn`, `streams`,
   `bytes_each`, `verified`, `gzip`, `wire_bytes`, `sse_events`, `ws_echo`, `transfer_ms`,

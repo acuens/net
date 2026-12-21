@@ -419,7 +419,7 @@ static int run(const char *name, dq *qs, int nq, const anet_dns_opts *o) {
                     anet_addr from;
                     int rc = anet_udp_recv(s, buf, sizeof buf, &got, &from, anet_left(until));
                     if (rc != ANET_OK) break;
-                    if (from.family != srv[si].family || memcmp(from.ip, srv[si].ip, 16) || from.port != srv[si].port) continue; /* not the server */
+                    if (from.family != srv[si].family || memcmp(from.ip, srv[si].ip, from.family == ANET_AF_INET ? 4 : 16) || from.port != srv[si].port) continue; /* not the server */
                     for (i = 0; i < nq; i++) {
                         if (qs[i].done || got < 2 || get16(buf) != qs[i].id) continue;
                         if (anet_dns_decode_reply(buf, got, qs[i].id, name, qs[i].type, &qs[i].m, qs[i].rr, RR_EACH, &qs[i].n) != ANET_OK) continue;

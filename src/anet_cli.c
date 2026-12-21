@@ -743,7 +743,7 @@ static int gzip_fixed(const uint8_t *in, size_t n, uint8_t **outp, size_t *len) 
 
 typedef struct srvctx {
     const char *dir;
-    int echo_ws, sse_demo, gzip;
+    int echo_ws, sse_demo, gzip, loop; /* loop: loopback's own server, /bytes up to 1 GiB */
 } srvctx;
 
 static uint8_t pattern(uint64_t i) { return (uint8_t)("acuens-net loopback payload: 0123456789abcdefghijklmnopqrstuvwxyz\n"[i % 65]); }
@@ -796,8 +796,8 @@ static int serve_handler(void *ctx, const anet_server_req *rq, anet_server_resp 
         free(o.p);
         return rc;
     }
-    if (!strcmp(rq->path, "/bytes")) { /* /bytes?n=N: N bytes of a known pattern, gzip when asked */
-        n = query_n(rq, 0, 1u << 30);
+    if (!strcmp(rq->path, "/bytes")) { /* /bytes?n=N: N bytes of a known pattern, gzip when asked; serve: N up to 16 MiB */
+        n = query_n(rq, 0, x->loop ? 1u << 30 : 16u << 20);
         if (!(b = (uint8_t *)malloc(n ? n : 1))) return 1;
         for (i = 0; i < n; i++) b[i] = pattern(i);
         if (x->gzip && ae && anet_list_has(ae, "gzip") && gzip_fixed(b, (size_t)n, &z, &zl) == ANET_OK) {
@@ -938,7 +938,7 @@ static int cmd_loopback(const args *a) {
     out w;
     memset(&so, 0, sizeof so), memset(&co, 0, sizeof co), memset(&x, 0, sizeof x), memset(rq, 0, sizeof rq), memset(rs, 0, sizeof rs);
     if (tls && ephemeral(&so, &co.tls, &cert, &key)) return fail(1, a->json, "loopback", anet_has_tls() ? "cannot make a certificate" : "TLS is not built in (-DANET_NO_TLS)");
-    x.echo_ws = x.sse_demo = 1, x.gzip = gz;
+    x.echo_ws = x.sse_demo = x.loop = 1, x.gzip = gz;
     so.http2 = a->set[O_HTTP2], so.handler = serve_handler, so.on_ws = echo_ws, so.ctx = &x;
     if (ipc) {
         uint8_t r[6];

@@ -987,7 +987,13 @@ int anet_server_run(anet_server *s, int timeout_ms) {
         if (!c->dead) flush(c);
         if (!c->dead && c->mode == M_H2 && s->o.max_requests && s->served >= s->o.max_requests && !anet_h2_active(c->h2) && !pending(c))
             c->closing = 1; /* the last request was answered: GOAWAY went out */
-        if (!c->dead && ((c->closing && !pending(c)) || anet_now_ms() - c->last > (uint64_t)s->o.idle_timeout_ms)) c->dead = 1;
+        if (!c->dead && ((c->closing && !pending(c)) || anet_now_ms() - c->last > (uint64_t)s->o.idle_timeout_ms)) {
+#ifndef ANET_NO_TLS
+            /* a graceful close: close_notify once, as far as the socket takes it now (dead follows: never again, no wait) */
+            if (c->tls && c->hs_done && anet_tls_close(c->tls) == ANET_OK) flush(c);
+#endif
+            c->dead = 1;
+        }
         if (c->dead) {
             *pp = c->next;
             s->nconns--;
