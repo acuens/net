@@ -654,14 +654,14 @@ static int h2_pump(pconn *p, rstate **rs, size_t n, uint64_t dl) {
     for (;;) {
         const uint8_t *d;
         size_t k, i, left = 0;
-        for (i = 0; i < n; i++) { /* streamed bodies: more as the queue drains */
+        for (i = 0; i < n && !rc; i++) { /* streamed bodies: more as the queue drains */
             rstate *s = rs[i];
             while (!s->done && !s->body_eof && anet_h2_queued(p->h2, s->stream) < 65536) {
                 uint8_t b[16384];
                 size_t got = 0;
                 if (s->body_read(s->req->ctx, b, sizeof b, &got) != 0) {
                     s->err = ANET_ERR_IO, s->done = 1;
-                    anet_h2_reset(p->h2, s->stream, 8);
+                    rc = anet_h2_reset(p->h2, s->stream, 8); /* not reset: the stream stays open, the connection goes */
                     break;
                 }
                 s->body_eof = !got;
@@ -669,7 +669,7 @@ static int h2_pump(pconn *p, rstate **rs, size_t n, uint64_t dl) {
             }
             left += !s->done;
         }
-        if ((rc = anet_h2_out(p->h2, &d, &k)) == 0 && k) {
+        if (!rc && (rc = anet_h2_out(p->h2, &d, &k)) == 0 && k) { /* a block not queued is never lost quietly */
             rc = anet_conn_write(cn, d, k, dl);
             if (!rc) anet_h2_out_commit(p->h2, k);
         }

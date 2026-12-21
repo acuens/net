@@ -701,6 +701,7 @@ static int send_block(anet_h2 *h, uint32_t id, const anet_header *hs, size_t n, 
     uint8_t *blk;
     size_t len = 0, off = 0, cap = 16, i;
     int rc, first = 1;
+    if (h->err) return ANET_ERR_H2; /* a session past repair sends no more header blocks (anet_h2_response) */
     for (i = 0; i < n; i++) cap += strlen(hs[i].name) + strlen(hs[i].value) + 12; /* the most HPACK can take */
     if (cap > (size_t)BLOCK_MAX * 16) return ANET_ERR_LIMIT;
     if (!(blk = (uint8_t *)anet_alloc(cap))) return ANET_ERR_NOMEM;
@@ -757,8 +758,9 @@ int anet_h2_trailers(anet_h2 *h, uint32_t id, const anet_header *hs, size_t n) {
     size_t i;
     int rc = ANET_OK;
     if (!h || (!hs && n) || !fields_ok_out(hs, n) || !check_fields(hs, n, 2)) return ANET_ERR_ARG;
+    if (h->err) return ANET_ERR_H2;
     if (!(s = find(h, id)) || s->local_done || s->q_end || (h->server && !s->head_sent)) return ANET_ERR_STATE;
-    for (i = 0; !rc && i < n; i++) {
+    for (i = 0, s->trailers.n = 0; !rc && i < n; i++) { /* from the start again after a failed try */
         rc = anet_buf_put(&s->trailers, hs[i].name, strlen(hs[i].name) + 1);
         if (!rc) rc = anet_buf_put(&s->trailers, hs[i].value, strlen(hs[i].value) + 1);
     }

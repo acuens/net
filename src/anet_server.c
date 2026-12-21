@@ -43,7 +43,7 @@ typedef struct sconn {
 struct anet_server_resp {
     sconn *c;
     uint32_t stream;
-    int state; /* 0 nothing sent, 1 streaming, 2 done */
+    int state; /* 0 nothing sent, 1 streaming, 2 done, 3 a head without its whole body */
     int head, chunked, version, close, ws_ok;
 };
 
@@ -164,8 +164,11 @@ static int out_str(sconn *c, const char *s) { return anet_buf_str(&c->out, s); }
 
 static int ws_sink(void *ctx, const void *d, size_t n) { return out_put((sconn *)ctx, d, n); }
 
+static void h1_process(sconn *c);
+
 static void top_up(sconn *c) { /* file data as the output drains */
     fsrc *f, **pp;
+    int ended = 0;
     for (pp = &c->files; (f = *pp) != 0;) {
         int done = 0;
         if (c->mode == M_H2 ? anet_h2_queued(c->h2, f->id) < OUT_HIGH : c->out.n < OUT_HIGH) {
@@ -176,18 +179,18 @@ static void top_up(sconn *c) { /* file data as the output drains */
                 done = 1;
             } else {
                 f->off += got, f->left -= got;
-                if (c->mode == M_H2) anet_h2_data(c->h2, f->id, b, got, !f->left);
-                else out_put(c, b, got);
                 done = !f->left;
+                if (c->mode == M_H2 ? anet_h2_data(c->h2, f->id, b, got, done) : out_put(c, b, got)) c->dead = done = 1; /* never a body with a hole */
             }
         }
         if (done) {
-            *pp = f->next;
+            *pp = f->next, ended = 1;
             anet_file_close(f->f), anet_free(f);
         } else {
             pp = &f->next;
         }
     }
+    if (ended && !c->files && c->mode == M_H1) h1_process(c); /* the file body is whole: now the pipelined requests behind it */
 }
 
 static int pending(sconn *c) {
@@ -273,7 +276,7 @@ static int no_body(int status) { return status < 200 || status == 204 || status 
 /* the head; len -1: streamed */
 static int write_head(anet_server_resp *w, int status, const anet_header *h, size_t n, int64_t len) {
     sconn *c = w->c;
-    size_t i;
+    size_t i, mark = c->out.n;
     int rc;
     if (w->state) return ANET_ERR_STATE;
     if (status < 100 || status > 599 || (!h && n) || !head_fields_ok(h, n)) return ANET_ERR_ARG;
@@ -329,10 +332,19 @@ static int write_head(anet_server_resp *w, int status, const anet_header *h, siz
     }
     if (!rc && w->close) rc = out_str(c, "Connection: close\r\n");
     if (!rc) rc = out_str(c, "\r\n");
-    if (rc) return rc;
+    if (rc) {
+        c->out.n = mark; /* never half a head */
+        return rc;
+    }
     w->state = len >= 0 || no_body(status) ? 2 : 1;
     if (no_body(status)) w->head = 1;
     return ANET_OK;
+}
+
+/* a write after the head failed: the response can no longer be whole (dispatch resets or closes) */
+static int broke(anet_server_resp *w, int rc) {
+    if (rc) w->state = 3;
+    return rc;
 }
 
 int anet_server_respond(anet_server_resp *w, int status, const anet_header *h, size_t n, const void *body, size_t len) {
@@ -340,8 +352,7 @@ int anet_server_respond(anet_server_resp *w, int status, const anet_header *h, s
     if (!w || (!body && len)) return ANET_ERR_ARG;
     if ((rc = write_head(w, status, h, n, (int64_t)len)) != 0) return rc;
     if (!len || w->head || no_body(status)) return ANET_OK;
-    if (w->c->mode == M_H2) return anet_h2_data(w->c->h2, w->stream, body, len, 1);
-    return out_put(w->c, body, len);
+    return broke(w, w->c->mode == M_H2 ? anet_h2_data(w->c->h2, w->stream, body, len, 1) : out_put(w->c, body, len));
 }
 
 int anet_server_start(anet_server_resp *w, int status, const anet_header *h, size_t n) {
@@ -353,9 +364,7 @@ int anet_server_write(anet_server_resp *w, const void *data, size_t n) {
     if (!w || (!data && n)) return ANET_ERR_ARG;
     if (w->state != 1) return ANET_ERR_STATE;
     if (!n || w->head) return ANET_OK;
-    if (w->c->mode == M_H2) return anet_h2_data(w->c->h2, w->stream, data, n, 0);
-    if (w->chunked) return anet_chunk_put(&w->c->out, data, n);
-    return out_put(w->c, data, n);
+    return broke(w, w->c->mode == M_H2 ? anet_h2_data(w->c->h2, w->stream, data, n, 0) : w->chunked ? anet_chunk_put(&w->c->out, data, n) : out_put(w->c, data, n));
 }
 
 int anet_server_end(anet_server_resp *w) {
@@ -365,7 +374,7 @@ int anet_server_end(anet_server_resp *w) {
     if (w->c->mode == M_H2) rc = anet_h2_data(w->c->h2, w->stream, 0, 0, 1);
     else if (w->chunked && !w->head) rc = anet_chunk_put(&w->c->out, 0, 0);
     w->state = 2;
-    return rc;
+    return broke(w, rc);
 }
 
 int anet_server_sse(anet_server_resp *w, const char *event, const char *data, const char *id) {
@@ -548,11 +557,10 @@ int anet_server_ws_accept(anet_server_resp *w, const anet_server_req *req) {
         return ANET_ERR_WS;
     }
     anet_ws_accept_key(key, acc);
-    rc = out_str(w->c, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ");
-    if (!rc) rc = out_str(w->c, acc);
-    if (!rc) rc = out_str(w->c, "\r\n\r\n");
-    if (!rc) rc = anet_ws_new_server(&w->c->ws, ws_sink, w->c, 0);
-    if (rc) return rc;
+    /* room for the whole 101 first, then the session: the head below cannot fail half written */
+    if ((rc = anet_buf_room(&w->c->out, 160)) != 0 || (rc = anet_ws_new_server(&w->c->ws, ws_sink, w->c, 0)) != 0) return rc;
+    out_str(w->c, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ");
+    out_str(w->c, acc), out_str(w->c, "\r\n\r\n");
     w->state = 2, w->ws_ok = 1;
     return ANET_OK;
 }
@@ -562,16 +570,20 @@ int anet_server_ws_accept(anet_server_resp *w, const anet_server_req *req) {
 static void dispatch(sconn *c, anet_server_req *rq, uint32_t stream, int version, int *close) {
     anet_server_resp w;
     anet_server *s = c->srv;
+    size_t mark = c->out.n; /* where this response starts (HTTP/1.1) */
     memset(&w, 0, sizeof w);
     w.c = c, w.stream = stream, w.version = version, w.head = !strcmp(rq->method, "HEAD");
     w.close = *close;
     rq->peer = c->peer, rq->tls = c->tls != 0, rq->stream = stream, rq->http_version = version;
-    if (s->o.handler(s->o.ctx, rq, &w) != 0 && w.state == 1) { /* it gave up in the middle: never a cut body that looks whole */
-        if (c->mode == M_H2) anet_h2_reset(c->h2, stream, 2);
-        else w.close = 1;
-    } else {
-        if (!w.state) status_only(&w, 500);
-        if (w.state == 1) anet_server_end(&w);
+    if (s->o.handler(s->o.ctx, rq, &w) != 0 && w.state == 1) w.state = 3; /* it gave up in the middle */
+    if (!w.state) status_only(&w, 500);
+    if (w.state == 1) anet_server_end(&w);
+    if (w.state != 2) { /* a head without its whole body, or not even a 500: never a cut response that looks whole */
+        if (c->mode == M_H2) {
+            if (anet_h2_reset(c->h2, stream, 2)) c->dead = 1;
+        } else {
+            c->out.n = mark, c->closing = 1; /* the responses before it still go out, then the connection closes */
+        }
     }
     if (w.ws_ok) c->mode = M_WS;
     *close = w.close;
@@ -604,7 +616,7 @@ static void h1_process(sconn *c) {
         c->dead = 1;
         return;
     }
-    while (!c->closing && c->mode == M_H1 && c->in.n) {
+    while (!c->dead && !c->closing && c->mode == M_H1 && c->in.n && !c->files) { /* a file still going out: the next request waits */
         anet_h1_head hd;
         size_t hl, body_at, total;
         int r = anet_h1_head_end(c->in.p, c->in.n, &hl), kind, close, rc;

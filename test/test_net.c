@@ -709,6 +709,8 @@ typedef struct hpeer {
     uint32_t sum[64];
     int body_len; /* the server answers each request with this many bytes */
     int trailers;
+    size_t hn_count; /* the field names of the last HEADERS (the first 4) */
+    char hn[4][16];
 } hpeer;
 
 static int hp_cb(void *ctx, const anet_h2_event *ev) {
@@ -718,7 +720,9 @@ static int hp_cb(void *ctx, const anet_h2_event *ev) {
     switch (ev->type) {
     case ANET_H2_HEADERS:
     case ANET_H2_DATA:
-        if (ev->type == ANET_H2_HEADERS) p->heads++;
+        if (ev->type == ANET_H2_HEADERS)
+            for (p->heads++, p->hn_count = 0; p->hn_count < ev->n_headers && p->hn_count < 4; p->hn_count++)
+                snprintf(p->hn[p->hn_count], sizeof p->hn[0], "%s", ev->headers[p->hn_count].name);
         if (p->server && ev->end_stream) { /* the request is whole: the answer */
             static const anet_header resp[2] = {{":status", "200"}, {"content-type", "application/octet-stream"}};
             static const anet_header tr[1] = {{"x-checksum", "ok"}};
@@ -1002,6 +1006,17 @@ static void test_h2(void) {
                   k ? "with content-length" : "of a checksum", k ? "a stream error" : "taken", s.resets, s.heads);
             anet_h2_free(s.h);
         }
+    }
+    { /* a session past repair (a connection error): no response, no trailers on a stream still open */
+        static const anet_header resp[1] = {{":status", "200"}}, tr[1] = {{"x-a", "1"}};
+        raw_start();
+        req_headers(h, "/e");
+        raw_headers(1, 4, h, 4);
+        raw_frame(8, 0, 0, "\x00\x00\x00\x00", 4); /* WINDOW_UPDATE of 0 */
+        rc = raw_run(&s);
+        CHECK(rc == ANET_ERR_H2 && s.heads == 1 && anet_h2_response(s.h, 1, resp, 1, 0) == ANET_ERR_H2 && anet_h2_trailers(s.h, 1, tr, 1) == ANET_ERR_H2,
+              "after a connection error: anet_h2_response and anet_h2_trailers say ANET_ERR_H2 (rc %d)", rc);
+        anet_h2_free(s.h);
     }
     /* connection errors: rapid reset, CONTINUATION flood, windows, frames */
     raw_start();
@@ -2522,6 +2537,70 @@ static void test_server_guards(void) {
     anet_server_free(s);
 }
 
+/* two requests in one write on one connection, the first a file: each response whole and in its place.
+   3: both 200 with their bodies; 2: whole and in order, one not 200 (allocations failing); 1: the connection
+   ended early (allocations failing); 0: bytes out of place (a response inside another's body) or no end */
+static char pipe_a[70000], pipe_b[1000];
+static const char *pipe_why = "";
+
+static void pipe_files(void) {
+    char path[600];
+    memcpy(pipe_a, big + 1, sizeof pipe_a), memcpy(pipe_b, big + 7, sizeof pipe_b);
+    path_of(path, sizeof path, "files");
+    MKDIR(path);
+    path_of(path, sizeof path, "files/pipe-a.txt");
+    put_file(path, pipe_a, sizeof pipe_a);
+    path_of(path, sizeof path, "files/pipe-b.txt");
+    put_file(path, pipe_b, sizeof pipe_b);
+}
+
+static int pipe_check(uint16_t port, const char *p1, const char *b1, size_t l1, const char *p2, const char *b2, size_t l2) {
+    static uint8_t got[300000];
+    char rq[300];
+    anet_addr a;
+    anet_sock *c = 0;
+    size_t n = 0, k, off = 0, w;
+    int rc, ok200 = 0, step;
+    const char *body[2];
+    size_t blen[2];
+    body[0] = b1, body[1] = b2, blen[0] = l1, blen[1] = l2;
+    anet_addr_parse(&a, "127.0.0.1", port);
+    snprintf(rq, sizeof rq, "GET %s HTTP/1.1\r\nHost: a\r\n\r\nGET %s HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", p1, p2);
+    if (anet_tcp_connect(&c, &a, 2000) != ANET_OK) return 1;
+    rc = anet_tcp_write(c, rq, strlen(rq), &w, 2000);
+    while (!rc && n < sizeof got && (rc = anet_tcp_read(c, got + n, sizeof got - n, &k, 5000)) == ANET_OK) n += k;
+    anet_tcp_close(c);
+    if (rc != ANET_CLOSED && rc != ANET_ERR_CONNECT && rc != ANET_ERR_IO) return pipe_why = "no end", 0; /* a hang */
+    for (step = 0; step < 2; step++) { /* each response by its Content-Length */
+        size_t hl;
+        uint64_t cl = 0;
+        const char *p;
+        int he = anet_h1_head_end(got + off, n - off, &hl);
+        if (he <= 0) return he < 0 ? (pipe_why = "a bad head", 0) : 1; /* a head cut by the close: an early end */
+        if (memcmp(got + off, "HTTP/1.1 ", 9) || !(p = strstr((const char *)got + off, "Content-Length: ")) || (size_t)(p - (const char *)got) > off + hl)
+            return pipe_why = "not a head with a length", 0;
+        cl = strtoull(p + 16, 0, 10);
+        if (off + hl + cl > n) return 1; /* cut short by the close */
+        if (!memcmp(got + off + 9, "200", 3)) { /* another status (500; 404 when the path could not be resolved) is whole by its length */
+            if (cl != blen[step] || memcmp(got + off + hl, body[step], blen[step])) return pipe_why = "a body not its own", 0;
+            ok200++;
+        }
+        off += hl + (size_t)cl;
+    }
+    return off != n ? (pipe_why = "bytes after the last response", 0) : 2 + (ok200 == 2);
+}
+
+static void test_pipeline(void) {
+    anet_server *s = start_server(0, 0, 0, 0);
+    int r1, r2;
+    if (!s) return;
+    pipe_files();
+    r1 = pipe_check(port_of(s), "/files/pipe-a.txt", pipe_a, sizeof pipe_a, "/hello", "hello world", 11);
+    r2 = pipe_check(port_of(s), "/files/pipe-a.txt", pipe_a, sizeof pipe_a, "/files/pipe-b.txt", pipe_b, sizeof pipe_b);
+    CHECK(r1 == 3 && r2 == 3, "pipelined behind a file: the 70000-byte body whole before the next response (%d, %d)", r1, r2);
+    anet_server_free(s);
+}
+
 static void test_ws_net(int tls) {
     anet_server *s;
     anet_ws_opts o;
@@ -2890,7 +2969,7 @@ static int s_ws(void) {
 
 /* The network scenarios start their own servers and free them (joining their threads) before they
    return: a server thread that accepted a connection late could otherwise allocate after the count. */
-static int s_client(int version) {
+static int s_client_at(int version, const char *path, size_t want) {
     anet_server *srv = start_server(1, 0, 0, 0);
     anet_client *c = 0;
     anet_client_opts co;
@@ -2899,10 +2978,12 @@ static int s_client(int version) {
     int rc;
     if (!srv) return ANET_ERR_NOMEM;
     memset(&co, 0, sizeof co);
-    snprintf(url, sizeof url, "http://127.0.0.1:%u/chunked", port_of(srv));
+    snprintf(url, sizeof url, "http://127.0.0.1:%u%s", port_of(srv), path);
     if ((rc = anet_client_new(&c, &co)) == 0) {
         rc = get(c, url, &r, version);
-        if (!rc && r.status == 200 && r.body_len != 100012) printf("FAIL a cut body taken as whole: %u bytes\n", (unsigned)r.body_len), fails++;
+        if (!rc && r.status == 200 && r.body_len != want) printf("FAIL a cut body taken as whole: %u bytes\n", (unsigned)r.body_len), fails++;
+        if (rc == ANET_ERR_TIMEOUT) /* a head whose body never came, never reset, never closed */
+            printf("FAIL the HTTP/%d client waited out its deadline: a response left open (allocation %ld failing)\n", version == 2 ? 2 : 1, fail_at), fails++;
         if (!rc) anet_resp_free(&r);
         anet_client_free(c);
     }
@@ -2910,8 +2991,11 @@ static int s_client(int version) {
     return rc;
 }
 
-static int s_client_h1(void) { return s_client(1); }
-static int s_client_h2(void) { return s_client(2); }
+static int s_client_h1(void) { return s_client_at(1, "/chunked", 100012); }
+static int s_client_h2(void) { return s_client_at(2, "/chunked", 100012); }
+/* one anet_server_respond of 1 MiB: its body can fail after the head went out */
+static int s_client_big_h1(void) { return s_client_at(1, "/big", sizeof big); }
+static int s_client_big_h2(void) { return s_client_at(2, "/big", sizeof big); }
 
 static int s_dns(void) {
     anet_dns_opts o;
@@ -2998,7 +3082,7 @@ static void h2raw_main(void *arg) {
         uint32_t open[16];
         size_t n = 0, got, w;
         int nopen = 0, pre = 0;
-        if (anet_tcp_accept(d->l, &c, 0, 100) != ANET_OK) continue;
+        if (anet_tcp_accept(d->l, &c, 0, 20) != ANET_OK) continue;
         anet_tcp_write(c, settings, 9, &w, 1000);
         while (n < sizeof b && anet_tcp_read(c, b + n, sizeof b - n, &got, 3000) == ANET_OK) {
             size_t off = 0;
@@ -3029,7 +3113,30 @@ static void h2raw_main(void *arg) {
     }
 }
 
-/* a POST with a body over h2c (one at a time, or as a batch of one), then a GET on the same client */
+/* a streamed request body: left bytes of big, in pieces as asked; the fail_on-th call fails */
+typedef struct up_src {
+    size_t left, sent;
+    int calls, fail_on;
+} up_src;
+
+static long up_fail_calls; /* allocations counted (since inject) when a read failed */
+
+static int up_read(void *ctx, void *buf, size_t cap, size_t *n) {
+    up_src *u = (up_src *)ctx;
+    if (++u->calls == u->fail_on) {
+        anet_mutex_lock(mu);
+        up_fail_calls = calls;
+        anet_mutex_unlock(mu);
+        return -1;
+    }
+    *n = u->left < cap ? u->left : cap;
+    memcpy(buf, big + u->sent, *n);
+    u->left -= *n, u->sent += *n;
+    return 0;
+}
+
+/* a POST over h2c (one at a time, as a batch of one, or a streamed body whose reading fails), then a GET
+   on the same client */
 static int s_client_h2_up(int many) {
     h2raw d;
     anet_addr a;
@@ -3050,10 +3157,15 @@ static int s_client_h2_up(int many) {
     memset(&co, 0, sizeof co);
     snprintf(url, sizeof url, "http://127.0.0.1:%u/up", (unsigned)a.port);
     if ((rc = anet_client_new(&c, &co)) == 0) {
-        memset(&q, 0, sizeof q);
+        up_src u;
+        memset(&q, 0, sizeof q), memset(&u, 0, sizeof u);
         q.url = url, q.method = "POST", q.body = "abc", q.body_len = 3, q.http_version = 2, q.timeout_ms = 5000;
-        rc = many ? anet_client_do_many(c, &q, &r, 1, &e) : anet_client_do(c, &q, &r);
+        if (many == 2) q.body = 0, q.body_len = 0, q.body_read = up_read, q.ctx = &u, q.body_size = -1, u.left = 50000, u.fail_on = 2;
+        rc = many == 1 ? anet_client_do_many(c, &q, &r, 1, &e) : anet_client_do(c, &q, &r);
         if (!rc) anet_resp_free(&r);
+        if (many == 2 && !rc) printf("FAIL a body whose reading failed was taken\n"), fails++;
+        if (many == 2) rc = ANET_OK; /* it fails by design: what counts is the connection after it */
+        q.body_read = 0;
         q.method = "GET", q.body = 0, q.body_len = 0;
         if ((rc2 = anet_client_do(c, &q, &r)) == 0) anet_resp_free(&r);
         anet_client_free(c);
@@ -3061,12 +3173,144 @@ static int s_client_h2_up(int many) {
     d.stop = 1;
     anet_thread_join(d.t);
     anet_tcp_close(d.l);
-    if (d.stale) printf("FAIL a request left half sent on a pooled HTTP/2 connection (%s, rc %d)\n", many ? "batch" : "one", rc), fails++;
+    if (d.stale) printf("FAIL a request left half sent on a pooled HTTP/2 connection (%s, rc %d)\n", many == 2 ? "read failed" : many ? "batch" : "one", rc), fails++;
     return rc ? rc : rc2;
 }
 
 static int s_client_h2_one(void) { return s_client_h2_up(0); }
+static int s_client_h2_readfail(void) { return s_client_h2_up(2); }
 static int s_client_h2_many(void) { return s_client_h2_up(1); }
+
+/* One round: a GET (the connection, pooled), a POST whose first body read fails, padded by pad bytes of
+   head, with allocation fail_k after inject() failing (a huge one: count only), then a GET. The stale count
+   of the raw server: a stream left open on a connection used again. */
+static int h2_readfail_round(size_t pad, long fail_k, long *seen) {
+    static char padv[400];
+    h2raw d;
+    anet_addr a;
+    anet_client *c = 0;
+    anet_client_opts co;
+    anet_req q;
+    anet_resp r;
+    anet_header xh[1];
+    up_src u;
+    char url[80];
+    memset(&d, 0, sizeof d);
+    anet_addr_parse(&a, "127.0.0.1:0", 0);
+    if (anet_tcp_listen(&d.l, &a, 8) || anet_sock_local(d.l, &a) || anet_thread_start(&d.t, h2raw_main, &d)) {
+        anet_tcp_close(d.l);
+        return -1;
+    }
+    memset(&co, 0, sizeof co);
+    snprintf(url, sizeof url, "http://127.0.0.1:%u/r", (unsigned)a.port);
+    if (anet_client_new(&c, &co) == 0) {
+        memset(&q, 0, sizeof q), memset(&u, 0, sizeof u);
+        q.url = url, q.http_version = 2, q.timeout_ms = 5000;
+        if (!anet_client_do(c, &q, &r)) anet_resp_free(&r);
+        memset(padv, 'Z', pad), padv[pad] = 0;
+        xh[0].name = "x-pad", xh[0].value = padv;
+        u.left = 50000, u.fail_on = 1;
+        q.method = "POST", q.headers = xh, q.n_headers = 1, q.body_read = up_read, q.ctx = &u, q.body_size = -1;
+        inject(fail_k);
+        if (!anet_client_do(c, &q, &r)) anet_resp_free(&r);
+        inject(-1);
+        *seen = up_fail_calls;
+        q.method = "GET", q.headers = 0, q.n_headers = 0, q.body_read = 0;
+        if (!anet_client_do(c, &q, &r)) anet_resp_free(&r);
+        anet_client_free(c);
+    }
+    d.stop = 1;
+    anet_thread_join(d.t);
+    anet_tcp_close(d.l);
+    return d.stale;
+}
+
+/* a body read that fails, and the RST_STREAM for it cannot be queued (its buffer's growth failing): the
+   connection is not pooled. Pads of head move the output buffer to the edge where the RST needs room. */
+static void test_reset_fail(void) {
+    size_t pad;
+    long seen = 0, base = live();
+    int stale = 0, runs = 0;
+    for (pad = 140; pad < 340; pad++) {
+        if (h2_readfail_round(pad, 1L << 30, &seen) < 0) continue;
+        stale += h2_readfail_round(pad, seen, &seen) > 0, runs++;
+    }
+    settle(base);
+    CHECK(!stale && runs > 150 && live() == base, "a failed body read whose RST_STREAM cannot be queued: the connection never pooled (%d of %d pads)", stale,
+          runs);
+}
+
+/* a streamed upload of 50000 bytes over h2c: never a 200 for fewer bytes than were read */
+static int s_client_h2_stream(void) {
+    anet_server *srv = start_server(1, 0, 0, 0);
+    anet_client *c = 0;
+    anet_client_opts co;
+    anet_req q;
+    anet_resp r;
+    up_src u;
+    char url[80];
+    int rc;
+    if (!srv) return ANET_ERR_NOMEM;
+    memset(&co, 0, sizeof co);
+    snprintf(url, sizeof url, "http://127.0.0.1:%u/echo", port_of(srv));
+    if ((rc = anet_client_new(&c, &co)) == 0) {
+        memset(&q, 0, sizeof q), memset(&u, 0, sizeof u);
+        u.left = 50000;
+        q.url = url, q.method = "POST", q.body_read = up_read, q.ctx = &u, q.body_size = -1, q.http_version = 2, q.timeout_ms = 5000;
+        if ((rc = anet_client_do(c, &q, &r)) == 0) {
+            if (r.status == 200 && (r.body_len != 10 || memcmp(r.body, "POST 50000", 10)))
+                printf("FAIL a streamed upload cut short, answered as whole: %.*s\n", (int)r.body_len, (const char *)r.body), fails++;
+            if (r.status != 200) rc = ANET_ERR_HTTP;
+            anet_resp_free(&r);
+        }
+        anet_client_free(c);
+    }
+    anet_server_free(srv);
+    return rc;
+}
+
+/* trailers that fail half added, then tried again: the peer gets exactly the three fields */
+static int s_h2_trailers(void) {
+    static char longv[3001];
+    anet_header tr[3];
+    hpeer c, s;
+    anet_header h[4];
+    uint32_t id = 0;
+    int rc;
+    memset(longv, 'v', 3000); /* the buffer grows for the second field: a failure there leaves the first behind */
+    tr[0].name = "x-a", tr[0].value = "1", tr[1].name = "x-b", tr[1].value = longv, tr[2].name = "x-c", tr[2].value = "3";
+    memset(&c, 0, sizeof c), memset(&s, 0, sizeof s);
+    s.server = 1;
+    if ((rc = anet_h2_new(&c.h, 0, 0, hp_cb, &c)) != 0) return rc;
+    if ((rc = anet_h2_new(&s.h, 1, 0, hp_cb, &s)) != 0) {
+        anet_h2_free(c.h);
+        return rc;
+    }
+    req_headers(h, "/t");
+    h[0].value = "POST";
+    if ((rc = anet_h2_request(c.h, h, 4, 0, &id)) == 0) {
+        rc = anet_h2_trailers(c.h, id, tr, 3);
+        if (rc && anet_h2_trailers(c.h, id, tr, 3) != ANET_OK) printf("FAIL trailers tried again after a failure (%d)\n", rc), fails++;
+        if (hp_pump(&c, &s, 1 << 20) < 0) {
+            if (!rc) rc = ANET_ERR_H2;
+        } else if (s.heads == 2 && (s.hn_count != 3 || strcmp(s.hn[0], "x-a") || strcmp(s.hn[1], "x-b") || strcmp(s.hn[2], "x-c"))) {
+            printf("FAIL trailers after a failed try: %u fields, %s %s %s\n", (unsigned)s.hn_count, s.hn[0], s.hn[1], s.hn[2]), fails++;
+        }
+    }
+    hp_free(&c, &s);
+    return rc;
+}
+
+/* the pipelined pair to the server while its allocations fail: whole responses in order, or an early end */
+static int s_server_pipe(void) {
+    anet_server *srv = start_server(0, 0, 0, 0);
+    int r;
+    if (!srv) return ANET_ERR_NOMEM;
+    r = pipe_check(port_of(srv), "/files/pipe-a.txt", pipe_a, sizeof pipe_a, "/hello", "hello world", 11);
+    anet_server_free(srv);
+    if (!r) printf("FAIL pipelined responses behind a file, allocation %ld failing: %s\n", fail_at, pipe_why), fails++;
+    return r == 3 ? ANET_OK : ANET_ERR_NOMEM;
+}
 
 static void test_oom(void) {
     long total = 0;
@@ -3074,16 +3318,25 @@ static void test_oom(void) {
     total += run_oom("HPACK", s_hpack, 100);
     total += run_oom("HTTP/2 sessions", s_h2, 400);
     total += run_oom("HTTP/2 requests going out", s_h2_send, 400);
+    total += run_oom("HTTP/2 trailers tried again", s_h2_trailers, 200);
     total += run_oom("SSE", s_sse, 100);
     total += run_oom("WebSocket frames", s_ws, 100);
     total += run_oom("HTTP/1.1 client and server", s_client_h1, 900);
     total += run_oom("HTTP/2 client and server", s_client_h2, 900);
+    total += run_oom("HTTP/1.1 client and server, a 1 MiB answer", s_client_big_h1, 900);
+    total += run_oom("HTTP/2 client and server, a 1 MiB answer", s_client_big_h2, 900);
     total += run_oom("an HTTP/2 upload, then a GET", s_client_h2_one, 600);
     total += run_oom("an HTTP/2 upload in a batch, then a GET", s_client_h2_many, 600);
+    total += run_oom("an HTTP/2 upload whose body fails to read, then a GET", s_client_h2_readfail, 600);
+    total += run_oom("a streamed HTTP/2 upload of 50000 bytes", s_client_h2_stream, 900);
+    test_reset_fail();
+    pipe_files();
+    total += run_oom("two pipelined requests behind a file (HTTP/1.1 server)", s_server_pipe, 900);
     total += run_oom("WebSocket client and server", s_ws_net, 900);
     total += run_oom("DNS resolver (UDP, then TCP)", s_dns, 400);
-    printf("allocation failures: %ld injected over %ld runs (inflate, HPACK, HTTP/2, HTTP/2 requests going out, SSE, WebSocket, client and server "
-           "over HTTP/1.1, HTTP/2 and WebSocket, HTTP/2 uploads then a GET, the DNS resolver); 0 crashes, 0 leaks, no half-sent request pooled\n",
+    printf("allocation failures: %ld injected over %ld runs (inflate, HPACK, HTTP/2, HTTP/2 requests and trailers going out, SSE, WebSocket, client "
+           "and server over HTTP/1.1, HTTP/2 and WebSocket, HTTP/2 uploads then a GET, streamed uploads, pipelined requests behind a file, the DNS "
+           "resolver); 0 crashes, 0 leaks, no half-sent request pooled, no response out of place\n",
            injected, total);
 }
 
@@ -3326,6 +3579,7 @@ int main(int argc, char **argv) {
     test_http_script();
     if (getenv("LEAKDBG")) printf("after test_http_script: %ld live\n", live());
     test_server_guards();
+    test_pipeline();
     if (getenv("LEAKDBG")) printf("after test_server_guards: %ld live\n", live());
     test_ws_net(0);
     if (getenv("LEAKDBG")) printf("after test_ws_net: %ld live\n", live());
