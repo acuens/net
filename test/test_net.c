@@ -1235,6 +1235,28 @@ static void test_ws(void) {
     CHECK(ws_run(1, f, n, 0, &m, &count, &code) == ANET_OK && m.op == ANET_WS_CLOSE && m.code == 1000 && m.len == 3, "close 1000");
     n = frame_of(f, 1, ANET_WS_CLOSE, 1, "", 0);
     CHECK(ws_run(1, f, n, 0, &m, &count, &code) == ANET_OK && m.code == 1005, "close without a code");
+    { /* RFC 6455 1.3 and 5.7: the examples, byte for byte */
+        char acc[29];
+        CHECK(anet_ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==", acc) == ANET_OK && !strcmp(acc, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "RFC 6455 1.3: the accept key");
+        n = unhex("810548656c6c6f", f);
+        CHECK(ws_run(0, f, n, 0, &m, &count, &code) == ANET_OK && m.op == ANET_WS_TEXT && m.len == 5 && !memcmp(m.data, "Hello", 5), "RFC 6455 5.7: unmasked text");
+        n = unhex("818537fa213d7f9f4d5158", f);
+        CHECK(ws_run(1, f, n, 0, &m, &count, &code) == ANET_OK && m.op == ANET_WS_TEXT && m.len == 5 && !memcmp(m.data, "Hello", 5), "RFC 6455 5.7: masked text");
+        n = unhex("010348656c" "80026c6f", f);
+        CHECK(ws_run(0, f, n, 0, &m, &count, &code) == ANET_OK && count == 1 && m.op == ANET_WS_TEXT && m.len == 5 && !memcmp(m.data, "Hello", 5),
+              "RFC 6455 5.7: a fragmented text message");
+        n = unhex("890548656c6c6f", f);
+        CHECK(ws_run(0, f, n, 0, &m, &count, &code) == ANET_OK && count == 1, "RFC 6455 5.7: an unmasked Ping");
+        n = unhex("8a8537fa213d7f9f4d5158", f);
+        CHECK(ws_run(1, f, n, 0, &m, &count, &code) == ANET_OK && m.op == ANET_WS_PONG && m.len == 5 && !memcmp(m.data, "Hello", 5), "RFC 6455 5.7: a masked Pong");
+        n = unhex("827e0100", f);
+        memset(f + n, 0x5a, 256), n += 256;
+        CHECK(ws_run(0, f, n, 0, &m, &count, &code) == ANET_OK && m.op == ANET_WS_BINARY && m.len == 256 && m.data[255] == 0x5a, "RFC 6455 5.7: 256 bytes, 16-bit length");
+        n = unhex("827f0000000000010000", f);
+        memset(f + n, 0xa5, 65536), n += 65536;
+        CHECK(ws_run(0, f, n, 0, &m, &count, &code) == ANET_OK && m.op == ANET_WS_BINARY && m.len == 65536 && m.data[65535] == 0xa5,
+              "RFC 6455 5.7: 64 KiB, 64-bit length");
+    }
     /* refused */
     {
         static const struct {
