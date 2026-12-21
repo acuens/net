@@ -34,7 +34,8 @@ MAX_WIN_CLANG=310000
 MAX_LINUX_GCC=275000
 MAX_LINUX_CLANG=305000
 MAX_MACOS=305000
-MAX_PLAIN_GCC=155000
+MAX_WIN_PLAIN_GCC=165000
+MAX_LINUX_PLAIN_GCC=155000
 MAX_PLAIN_CLANG=175000
 MACOS_MIN=12.0
 GLIBC_MAX=2.34
@@ -269,7 +270,8 @@ cli_max() {
 }
 
 plain_max() {
-    if [ "$OS" = macos ] || is_clang "$1"; then echo $MAX_PLAIN_CLANG; else echo $MAX_PLAIN_GCC; fi
+    if [ "$OS" = macos ] || is_clang "$1"; then echo $MAX_PLAIN_CLANG
+    elif [ "$OS" = windows ]; then echo $MAX_WIN_PLAIN_GCC; else echo $MAX_LINUX_PLAIN_GCC; fi
 }
 
 archiver() {

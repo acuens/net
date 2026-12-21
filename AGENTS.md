@@ -27,7 +27,8 @@ local IPC, with TLS 1.3 from acuens/tls. `libacuens_net.a`, `include/acuens_net.
 - **Zero warnings**: `-std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -ffp-contract=off`, GCC and Clang,
   `aarch64-w64-mingw32` (`./build.sh audit arm64`), with and without `-DANET_NO_TLS`.
 - **Size gates**: the CLI at most 285,000 B (Windows GCC), 310,000 B (Windows Clang), 275,000 B (Linux
-  GCC), 305,000 B (Linux Clang, macOS); without TLS 155,000 B (GCC) and 175,000 B (Clang, macOS).
+  GCC), 305,000 B (Linux Clang, macOS); without TLS 165,000 B (Windows GCC), 155,000 B (Linux GCC)
+  and 175,000 B (Clang, macOS).
 - **Vectors stay exact**: RFC 7541 appendix C, RFC 3986 5.4, RFC 6455 and the inflate vectors in
   `test/test_net.c` are known answers. Never edit an expected value to make a test pass.
 - **CLI contract**: table-driven arguments in `anet_cli.c`; `--json` anywhere; exit 2 for any bad

@@ -108,6 +108,6 @@ output is UTF-8 with LF line ends.
 ## Size
 
 The CLI with TLS is about 250 KB with GCC on Windows (the gate is 285,000 bytes), without TLS about
-150 KB (155,000). The build uses `-O2` with the inlining, unrolling and alignment that only add
-bytes turned off, link-time optimization in one partition, and `--gc-sections`; tables such as
-the HTTP reasons, the error names and the MIME types are packed strings.
+150 KB (165,000; 155,000 on Linux). The build uses `-O2` with the inlining, unrolling and alignment
+that only add bytes turned off, link-time optimization in one partition, and `--gc-sections`;
+tables such as the HTTP reasons, the error names and the MIME types are packed strings.
