@@ -1673,8 +1673,8 @@ static void dnsd_main(void *p) {
                 }
                 if (n == need && (len = dns_answer(d, q + 2, n - 2, r + 2, sizeof r - 2, 1, &spoof)) != 0) {
                     r[0] = (uint8_t)(len >> 8), r[1] = (uint8_t)len;
+                    d->tcp_queries++; /* before the answer, which the resolver may check at once */
                     anet_tcp_write(c, r, len + 2, &got, 2000);
-                    d->tcp_queries++;
                 }
                 anet_tcp_close(c);
             }
@@ -1785,6 +1785,7 @@ static void proxy_main(void *p) {
                 anet_tcp_close(t), t = 0;
                 if (anet_tcp_connect(&t, &to, 2000)) goto done;
             }
+            x->tunnels++; /* counted before the answer: the client checks the count as soon as it has it */
             anet_tcp_write(c, "HTTP/1.1 200 Connection Established\r\n\r\n", 39, &w, 1000);
         } else { /* SOCKS5 */
             if (read_n(c, b, 2) || b[0] != 5 || read_n(c, b + 2, b[1])) goto done;
@@ -1818,9 +1819,9 @@ static void proxy_main(void *p) {
                 anet_tcp_write(c, "\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00", 10, &w, 1000);
                 goto done;
             }
+            x->tunnels++;
             anet_tcp_write(c, "\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00", 10, &w, 1000);
         }
-        x->tunnels++;
         relay(c, t);
     done:
         anet_tcp_close(c);
@@ -1870,11 +1871,14 @@ static void test_transport(void) {
     CHECK(anet_tcp_read(0, buf, 1, &n, 0) == ANET_ERR_ARG && anet_tcp_read(s, buf, 1, &n, -1) == ANET_ERR_ARG, "bad arguments");
     anet_tcp_close(c), anet_tcp_close(s), c = s = 0;
     /* Happy Eyeballs: the first address refuses (on Windows a refusal takes about 2 s), the second wins in time */
-    list[0] = a, list[1] = a;
-    anet_tcp_close(l), l = 0;
-    anet_addr_parse(&a, "127.0.0.1:0", 0);
-    anet_tcp_listen(&l, &a, 8), anet_sock_local(l, &a);
-    list[1] = a;
+    { /* the new listener before the old one closes: the closed port can never be the new one's */
+        anet_sock *old = l;
+        list[0] = a;
+        anet_addr_parse(&a, "127.0.0.1:0", 0);
+        anet_tcp_listen(&l, &a, 8), anet_sock_local(l, &a);
+        list[1] = a;
+        anet_tcp_close(old);
+    }
     {
         size_t win = 9;
         t0 = anet_now_ms();

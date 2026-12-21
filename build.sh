@@ -397,6 +397,18 @@ host_clang() {
     return 1
 }
 
+# a test program run quietly: its last line, or on failure its FAIL lines and the log's path
+run_quiet() {
+    local log=$1 label=$2
+    shift 2
+    if "$@" > "$log" 2>&1; then
+        echo "$label$(tail -n 1 "$log")"
+    else
+        grep -E '^FAIL|failures|Sanitizer|runtime error' "$log" | sed "s|^|$label|" || true
+        die "test: $1 failed (the whole output: $log)"
+    fi
+}
+
 run_tests() {
     local py cc fuzz=${FUZZ:-5000} alt="" occ clang curl=""
     py=$(find_python) || die "test: needs Python 3.8+ (set PYTHON)"
@@ -406,11 +418,11 @@ run_tests() {
     build_test "$cc" "build/test_net$EXE" 0 $(size_flags "$cc")
     "./build/test_net$EXE" --fuzz "$fuzz" --work build/test-work
     build_test "$cc" "build/test_net_plain$EXE" 1 $(size_flags "$cc")
-    "./build/test_net_plain$EXE" --fuzz "$fuzz" --work build/test-work-plain | tail -n 1
+    run_quiet build/test_net_plain.log "" "./build/test_net_plain$EXE" --fuzz "$fuzz" --work build/test-work-plain
     if [ "${SANITIZE:-1}" != 0 ]; then
         if clang=$(host_clang) && sanitizer_works "$clang" "${TRAP[@]}"; then
             build_test "$clang" "build/test_net_ubsan$EXE" 0 "${TRAP[@]}"
-            "./build/test_net_ubsan$EXE" --fuzz "$fuzz" --work build/test-work-ubsan | tail -n 1 | sed 's/^/UBSan (trap): /'
+            run_quiet build/test_net_ubsan.log "UBSan (trap): " "./build/test_net_ubsan$EXE" --fuzz "$fuzz" --work build/test-work-ubsan
         else
             echo "test_net UBSan (trap): skipped (no clang for this host that builds -fsanitize-trap=all; on Windows a MinGW-w64 clang)"
         fi
@@ -418,8 +430,8 @@ run_tests() {
             sanitizer_works "$cc" -fsanitize=address,undefined,float-cast-overflow ||
                 die "test: the compiler cannot build with -fsanitize=address,undefined,float-cast-overflow (SANITIZE=0 to skip)"
             build_test "$cc" build/test_net_asan 0 "${SAN[@]}"
-            ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 ./build/test_net_asan --fuzz "$fuzz" --work build/test-work-asan |
-                tail -n 1 | sed 's/^/ASan + UBSan + LSan: /'
+            ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 run_quiet build/test_net_asan.log "ASan + UBSan + LSan: " \
+                ./build/test_net_asan --fuzz "$fuzz" --work build/test-work-asan
         fi
     fi
     build_lib
