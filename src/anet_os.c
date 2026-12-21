@@ -941,8 +941,9 @@ int anet_ipc_connect(anet_sock **out, const char *name, int timeout_ms) {
                         NULL);
         if (h != INVALID_HANDLE_VALUE) break;
         if (GetLastError() != ERROR_PIPE_BUSY || !anet_left(dl)) {
+            int busy = GetLastError() == ERROR_PIPE_BUSY; /* before anet_free, which may change it */
             anet_free(w);
-            return GetLastError() == ERROR_PIPE_BUSY ? ANET_ERR_TIMEOUT : ANET_ERR_CONNECT;
+            return busy ? ANET_ERR_TIMEOUT : ANET_ERR_CONNECT;
         }
         WaitNamedPipeW(w, (DWORD)ANET_MIN(anet_left(dl), 50));
     }
@@ -961,6 +962,15 @@ static int pipe_avail(anet_sock *s, DWORD *avail) {
     *avail = 0;
     if (!PeekNamedPipe(s->h, NULL, 0, NULL, avail, NULL)) return GetLastError() == ERROR_BROKEN_PIPE ? ANET_CLOSED : ANET_ERR_IO;
     return ANET_OK;
+}
+
+/* an event within ms by the monotonic clock: a wait may end up to a clock tick early, so wait again */
+static int wait_event(HANDLE h, int ms) {
+    uint64_t dl = anet_deadline(ms);
+    DWORD r;
+    do r = WaitForSingleObject(h, (DWORD)anet_left(dl));
+    while (r == WAIT_TIMEOUT && anet_left(dl) > 0);
+    return r == WAIT_OBJECT_0;
 }
 
 static int pipe_read(anet_sock *s, void *buf, size_t cap, size_t *n, int timeout_ms) {
@@ -984,7 +994,7 @@ static int pipe_read(anet_sock *s, void *buf, size_t cap, size_t *n, int timeout
             return ANET_CLOSED;
         }
         if (e != ERROR_IO_PENDING) return ANET_ERR_IO;
-        if (WaitForSingleObject(s->rov.hEvent, (DWORD)(timeout_ms ? timeout_ms : 1000)) != WAIT_OBJECT_0) CancelIoEx(s->h, &s->rov);
+        if (!wait_event(s->rov.hEvent, timeout_ms ? timeout_ms : 1000)) CancelIoEx(s->h, &s->rov);
     }
     if (!GetOverlappedResult(s->h, &s->rov, &got, TRUE)) {
         DWORD e = GetLastError();
