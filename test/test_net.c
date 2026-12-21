@@ -1688,13 +1688,15 @@ static int dnsd_start(dnsd *d) {
     memset(d, 0, sizeof *d);
     for (tries = 0; tries < 20; tries++) {
         anet_addr_parse(&a, "127.0.0.1:0", 0);
-        if (anet_udp_open(&d->udp, ANET_AF_INET) || anet_udp_bind(d->udp, &a)) return -1;
+        if (anet_udp_open(&d->udp, ANET_AF_INET) || anet_udp_bind(d->udp, &a)) break;
         anet_sock_local(d->udp, &d->addr);
         if (anet_tcp_listen(&d->tcp, &d->addr, 16) == ANET_OK) break;
         anet_udp_close(d->udp), d->udp = 0;
     }
-    if (!d->tcp) return -1;
-    return anet_thread_start(&d->t, dnsd_main, d);
+    if (d->tcp && anet_thread_start(&d->t, dnsd_main, d) == ANET_OK) return 0;
+    anet_udp_close(d->udp), anet_tcp_close(d->tcp); /* also when an allocation failed on the way */
+    d->udp = d->tcp = 0;
+    return -1;
 }
 
 static void dnsd_stop(dnsd *d) {
@@ -2484,7 +2486,7 @@ static void settle(long base) {
 }
 
 static long run_oom(const char *what, scen_fn fn, long max) {
-    long k, base = live();
+    long k, left, base = live();
     int rc = ANET_ERR_NOMEM;
     for (k = 0; k < max; k++) {
         long before, s0 = seq;
@@ -2495,8 +2497,9 @@ static long run_oom(const char *what, scen_fn fn, long max) {
         anet_mutex_unlock(mu);
         inject(-1);
         settle(base);
-        CHECK(live() == base, "%s: leaked %ld blocks at failure %ld (rc %d)", what, live() - base, k, rc);
-        if (live() != base && getenv("LEAKDBG")) show_live(s0);
+        left = live() - base;
+        CHECK(!left, "%s: leaked %ld blocks at failure %ld (rc %d)", what, left, k, rc);
+        if (left && getenv("LEAKDBG")) show_live(s0);
         if (rc == ANET_OK && before <= k) break; /* no allocation failed: done */
     }
     CHECK(rc == ANET_OK, "%s: never completed (%d)", what, rc);
@@ -2561,22 +2564,25 @@ static int s_ws(void) {
     return ws_run(1, f, n, 0, &m, &count, &code) == ANET_OK && count == 1 ? ANET_OK : ANET_ERR_NOMEM;
 }
 
-static anet_server *oom_srv;
-static dnsd oom_dns;
-
+/* The network scenarios start their own servers and free them (joining their threads) before they
+   return: a server thread that accepted a connection late could otherwise allocate after the count. */
 static int s_client(int version) {
+    anet_server *srv = start_server(1, 0, 0, 0);
     anet_client *c = 0;
     anet_client_opts co;
     anet_resp r;
     char url[80];
     int rc;
+    if (!srv) return ANET_ERR_NOMEM;
     memset(&co, 0, sizeof co);
-    snprintf(url, sizeof url, "http://127.0.0.1:%u/chunked", port_of(oom_srv));
-    if ((rc = anet_client_new(&c, &co)) != 0) return rc;
-    rc = get(c, url, &r, version);
-    if (!rc && r.status == 200 && r.body_len != 100012) printf("FAIL a cut body taken as whole: %u bytes\n", (unsigned)r.body_len), fails++;
-    if (!rc) anet_resp_free(&r);
-    anet_client_free(c);
+    snprintf(url, sizeof url, "http://127.0.0.1:%u/chunked", port_of(srv));
+    if ((rc = anet_client_new(&c, &co)) == 0) {
+        rc = get(c, url, &r, version);
+        if (!rc && r.status == 200 && r.body_len != 100012) printf("FAIL a cut body taken as whole: %u bytes\n", (unsigned)r.body_len), fails++;
+        if (!rc) anet_resp_free(&r);
+        anet_client_free(c);
+    }
+    anet_server_free(srv);
     return rc;
 }
 
@@ -2587,25 +2593,34 @@ static int s_dns(void) {
     anet_dns_opts o;
     anet_addr out[8];
     size_t n;
+    dnsd d;
+    int rc;
+    if (dnsd_start(&d)) return ANET_ERR_NOMEM;
     memset(&o, 0, sizeof o);
-    o.servers = &oom_dns.addr, o.n_servers = 1, o.no_hosts = 1, o.timeout_ms = 2000;
-    return anet_dns_resolve("big.test", ANET_AF_INET, out, 8, &n, &o);
+    o.servers = &d.addr, o.n_servers = 1, o.no_hosts = 1, o.timeout_ms = 2000;
+    rc = anet_dns_resolve("big.test", ANET_AF_INET, out, 8, &n, &o);
+    dnsd_stop(&d);
+    return rc;
 }
 
 static int s_ws_net(void) {
+    anet_server *srv = start_server(1, 0, 0, 0);
     anet_ws_opts o;
     anet_ws *w = 0;
     char url[80];
     const uint8_t *d;
     size_t n;
     int op, rc;
+    if (!srv) return ANET_ERR_NOMEM;
     memset(&o, 0, sizeof o);
-    snprintf(url, sizeof url, "ws://127.0.0.1:%u/ws", port_of(oom_srv));
-    if ((rc = anet_ws_connect(&w, url, &o)) != 0) return rc;
-    rc = anet_ws_send(w, ANET_WS_TEXT, "x", 1);
-    if (!rc) rc = anet_ws_recv(w, &op, &d, &n, 2000);
-    if (!rc) anet_ws_close(w, 1000, 0);
-    anet_ws_free(w);
+    snprintf(url, sizeof url, "ws://127.0.0.1:%u/ws", port_of(srv));
+    if ((rc = anet_ws_connect(&w, url, &o)) == 0) {
+        rc = anet_ws_send(w, ANET_WS_TEXT, "x", 1);
+        if (!rc) rc = anet_ws_recv(w, &op, &d, &n, 2000);
+        if (!rc) anet_ws_close(w, 1000, 0);
+        anet_ws_free(w);
+    }
+    anet_server_free(srv);
     return rc;
 }
 
@@ -2616,17 +2631,10 @@ static void test_oom(void) {
     total += run_oom("HTTP/2 sessions", s_h2, 400);
     total += run_oom("SSE", s_sse, 100);
     total += run_oom("WebSocket frames", s_ws, 100);
-    oom_srv = start_server(1, 0, 0, 0);
-    if (oom_srv && dnsd_start(&oom_dns) == 0) {
-        total += run_oom("HTTP/1.1 client and server", s_client_h1, 600);
-        total += run_oom("HTTP/2 client and server", s_client_h2, 600);
-        total += run_oom("WebSocket client and server", s_ws_net, 600);
-        total += run_oom("DNS resolver (UDP, then TCP)", s_dns, 300);
-        dnsd_stop(&oom_dns);
-    } else {
-        CHECK(0, "the servers for allocation failures");
-    }
-    anet_server_free(oom_srv);
+    total += run_oom("HTTP/1.1 client and server", s_client_h1, 900);
+    total += run_oom("HTTP/2 client and server", s_client_h2, 900);
+    total += run_oom("WebSocket client and server", s_ws_net, 900);
+    total += run_oom("DNS resolver (UDP, then TCP)", s_dns, 400);
     printf("allocation failures: %ld injected over %ld runs (inflate, HPACK, HTTP/2, SSE, WebSocket, client and server over HTTP/1.1, HTTP/2 and "
            "WebSocket, the DNS resolver); 0 crashes, 0 leaks\n",
            injected, total);
