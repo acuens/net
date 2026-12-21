@@ -1087,8 +1087,10 @@ int anet_ipc_listen(anet_sock **out, const char *name) {
         sfd probe;
         int live;
         if (!S_ISSOCK(st.st_mode)) return ANET_ERR_IO; /* never replace a file that is not a socket */
-        if ((probe = open_fd(0, SOCK_STREAM, 0)) == BAD_FD) return ANET_ERR_IO;
-        live = connect(probe, (struct sockaddr *)&sa, len) == 0 || errno == EINPROGRESS || errno == EAGAIN;
+        /* a datagram probe: a live stream listener answers EPROTOTYPE and its accept queue stays
+           untouched (a stream connect() would queue a connection there); only ECONNREFUSED means stale */
+        if ((probe = open_fd(0, SOCK_DGRAM, 0)) == BAD_FD) return ANET_ERR_IO;
+        live = connect(probe, (struct sockaddr *)&sa, len) == 0 || errno != ECONNREFUSED;
         close_fd(probe);
         if (live) return ANET_ERR_IO; /* somebody listens there */
         unlink(name);
@@ -1650,9 +1652,13 @@ int anet_os_read_file(const char *path, size_t max, char **data, size_t *len) {
     size_t got = 0;
     *data = 0, *len = 0;
     if (fd < 0) return ANET_ERR_IO;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_size > max) {
+    if (fstat(fd, &st) != 0) {
         close(fd);
-        return S_ISREG(st.st_mode) && (uint64_t)st.st_size > max ? ANET_ERR_LIMIT : ANET_ERR_IO;
+        return ANET_ERR_IO;
+    }
+    if (!S_ISREG(st.st_mode) || (uint64_t)st.st_size > max) {
+        close(fd);
+        return S_ISREG(st.st_mode) ? ANET_ERR_LIMIT : ANET_ERR_IO;
     }
     if (!(b = (char *)anet_alloc((size_t)st.st_size + 1))) {
         close(fd);

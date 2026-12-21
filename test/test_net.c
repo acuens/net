@@ -1501,6 +1501,7 @@ static int handler(void *ctx, const anet_server_req *rq, anet_server_resp *w) {
     (void)ctx;
     HS.hits++;
     if (!strcmp(rq->path, "/hello")) return anet_server_respond(w, 200, text, 1, "hello world", 11);
+    if (!strcmp(rq->path, "/target")) return anet_server_respond(w, 200, text, 1, rq->target, strlen(rq->target));
     if (!strcmp(rq->path, "/chunked")) {
         int rc = anet_server_start(w, 200, text, 1);
         if (!rc) rc = anet_server_write(w, "part1-", 6);
@@ -1531,7 +1532,7 @@ static int handler(void *ctx, const anet_server_req *rq, anet_server_resp *w) {
     if (!strcmp(rq->path, "/sse")) {
         int rc = anet_server_start(w, 200, sse, 1), i;
         for (i = 1; !rc && i <= 3; i++) {
-            char id[8], data[32];
+            char id[16], data[48]; /* room for any int: GCC may not bound i under ASan */
             snprintf(id, sizeof id, "%d", i), snprintf(data, sizeof data, "line %d\nmore %d", i, i);
             rc = anet_server_sse(w, i == 2 ? "special" : 0, data, id);
         }
@@ -1756,6 +1757,12 @@ static void relay(anet_sock *a, anet_sock *b) {
     }
 }
 
+/* "localhost" and names under it (RFC 6761) */
+static int is_localhost(const char *h) {
+    size_t n = strlen(h);
+    return !strcmp(h, "localhost") || (n > 10 && !strcmp(h + n - 10, ".localhost"));
+}
+
 static int read_n(anet_sock *s, uint8_t *b, size_t n) {
     size_t off = 0, got;
     while (off < n)
@@ -1834,7 +1841,7 @@ static void proxy_main(void *p) {
                 char host[300];
                 if (read_n(c, b + 4, 1) || read_n(c, b + 5, (size_t)b[4] + 2)) goto done;
                 memcpy(host, b + 5, b[4]), host[b[4]] = 0;
-                anet_addr_parse(&to, !strcmp(host, "localhost") ? "127.0.0.1" : host, 0);
+                anet_addr_parse(&to, is_localhost(host) ? "127.0.0.1" : host, 0);
                 to.port = (uint16_t)(b[5 + b[4]] << 8 | b[6 + b[4]]);
             } else {
                 goto done;
@@ -1952,17 +1959,38 @@ static void test_ipc(void) {
 #if defined(_WIN32)
     snprintf(name, sizeof name, "acuens-net-test-%u", (unsigned)(anet_now_ms() & 0xffffff));
 #else
-    snprintf(name, sizeof name, "%s/ipc.sock", work);
+    snprintf(name, sizeof name, "%.90s/ipc.sock", work); /* within sun_path: 104 bytes (macOS), 108 (Linux) */
 #endif
     CHECK(anet_ipc_listen(&l, name) == ANET_OK, "IPC listen");
     if (!l) return;
     {
         anet_sock *l2 = 0;
-        CHECK(anet_ipc_listen(&l2, name) != ANET_OK, "a second listener on the same name refused");
-        anet_ipc_close(l2);
+        int k, refused = 0;
+        for (k = 0; k < 3; k++) refused += anet_ipc_listen(&l2, name) != ANET_OK, anet_ipc_close(l2), l2 = 0;
+        CHECK(refused == 3, "a second listener on the same name refused (3 tries)");
     }
     t0 = anet_now_ms();
+    /* the refused listeners' probes left nothing in the accept queue */
     CHECK(anet_ipc_accept(l, &c, 80) == ANET_ERR_TIMEOUT && anet_now_ms() - t0 >= 70, "IPC accept times out");
+    if (c) anet_ipc_close(c), c = 0;
+#if !defined(_WIN32)
+    { /* a socket file whose listener is gone (moved aside while listening, then closed) is taken over;
+         a regular file in the way never is */
+        char moved[200], stale[200];
+        anet_sock *l3 = 0;
+        FILE *f;
+        snprintf(moved, sizeof moved, "%.90s/moved.sock", work), snprintf(stale, sizeof stale, "%.90s/stale.sock", work);
+        remove(moved), remove(stale);
+        CHECK(anet_ipc_listen(&l3, moved) == ANET_OK && rename(moved, stale) == 0, "a socket file moved aside");
+        anet_ipc_close(l3), l3 = 0;
+        CHECK(anet_ipc_listen(&l3, stale) == ANET_OK, "a stale socket file taken over");
+        anet_ipc_close(l3), l3 = 0;
+        if ((f = fopen(stale, "wb")) != 0) fclose(f);
+        CHECK(anet_ipc_listen(&l3, stale) != ANET_OK, "a regular file never replaced");
+        anet_ipc_close(l3), l3 = 0;
+        remove(stale);
+    }
+#endif
     anet_thread_start(&t, ipc_server, l);
     CHECK(anet_ipc_connect(&c, name, 2000) == ANET_OK, "IPC connect");
     for (rc = ANET_OK; rc == ANET_OK && got < 200000;) { /* 20000 bytes out, their echo back, ten times */
@@ -2244,6 +2272,26 @@ static void test_http_net(void) {
         }
         CHECK(rc == ANET_OK && okn == 16, "16 h2c streams on one connection: %d, %d whole", rc, okn);
     }
+    { /* one batch of h2c streams: each its own path and query; a bad header fails its request alone, with ANET_ERR_ARG */
+        static const anet_header no_name[1] = {{0, "x"}}, te[1] = {{"Transfer-Encoding", "chunked"}}, crlf[1] = {{"X-A", "b\r\nX-C: d"}};
+        char urls[4][100], want[32];
+        int okn = 0;
+        for (i = 0; i < 7; i++) {
+            memset(&q[i], 0, sizeof q[i]);
+            q[i].http_version = 2, q[i].url = urls[i % 4];
+            if (i < 4) snprintf(urls[i], sizeof urls[i], "%s/target?s=%d", base, i);
+        }
+        q[4].headers = no_name, q[5].headers = te, q[6].headers = crlf, q[4].n_headers = q[5].n_headers = q[6].n_headers = 1;
+        rc = anet_client_do_many(c, q, rs, 7, errs);
+        for (i = 0; i < 4; i++) {
+            snprintf(want, sizeof want, "/target?s=%d", i);
+            okn += !errs[i] && rs[i].status == 200 && rs[i].http_version == 20 && rs[i].body_len == strlen(want) && !memcmp(rs[i].body, want, rs[i].body_len);
+        }
+        CHECK(okn == 4, "a batch of 4 h2c streams, each answered for its own target: %d", okn);
+        CHECK(rc == ANET_ERR_ARG && errs[4] == ANET_ERR_ARG && errs[5] == ANET_ERR_ARG && errs[6] == ANET_ERR_ARG,
+              "bad headers in a batch: ANET_ERR_ARG, not ANET_ERR_NOMEM: %d %d %d %d", rc, errs[4], errs[5], errs[6]);
+        for (i = 0; i < 7; i++) anet_resp_free(&rs[i]);
+    }
     anet_client_free(c);
     anet_server_free(s), anet_server_free(s2);
 }
@@ -2279,6 +2327,29 @@ static void test_http_script(void) {
         rc = get(c, url, &r, 1);
         CHECK(rc == cases[k].want, "%s: %d, want %d", cases[k].what, rc, cases[k].want);
         if (!rc) anet_resp_free(&r);
+        anet_client_free(c);
+        script_stop(&s);
+    }
+    { /* HEAD, 304 and 204 name an encoding but carry no body: no decoder, nothing to inflate, the connection kept */
+        static const char *const want_m[3] = {"HEAD", "GET", "GET"};
+        static const int want_st[3] = {200, 304, 204};
+        anet_req q;
+        script s;
+        int k;
+        memset(&s, 0, sizeof s);
+        s.resp[0] = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 123\r\n\r\n";
+        s.resp[1] = "HTTP/1.1 304 Not Modified\r\nContent-Encoding: gzip\r\n\r\n";
+        s.resp[2] = "HTTP/1.1 204 No Content\r\nContent-Encoding: deflate\r\n\r\n", s.n = 3;
+        snprintf(url, sizeof url, "http://127.0.0.1:%u/", script_start(&s));
+        anet_client_new(&c, &co);
+        for (k = 0; k < 3; k++) {
+            memset(&q, 0, sizeof q);
+            q.url = url, q.method = want_m[k], q.http_version = 1, q.timeout_ms = 10000;
+            rc = anet_client_do(c, &q, &r);
+            CHECK(rc == ANET_OK && r.status == want_st[k] && r.body_len == 0 && r.reused == (k > 0), "%s answered %d with Content-Encoding and no body: %d, status %d",
+                  want_m[k], want_st[k], rc, r.status);
+            if (!rc) anet_resp_free(&r);
+        }
         anet_client_free(c);
         script_stop(&s);
     }
@@ -2407,6 +2478,30 @@ static void test_proxy_net(void) {
         CHECK(anet_proxy_connect(&t, &px, "127.0.0.1\r\nX: y", 80, 3000) == ANET_ERR_ARG, "CR LF in the target refused");
         proxy_stop(socks ? &sp : &hp);
     }
+    { /* a pool key past 480 bytes: a 237-byte origin through a 237-byte proxy name, both under localhost */
+        char th[240], ph[240], lurl[300], lpurl[300];
+        size_t j;
+        uint16_t pp = proxy_start(&sp, 1, 1);
+        for (j = 0; j < 228; j++) th[j] = j % 57 == 56 ? '.' : (char)('a' + j % 26), ph[j] = j % 57 == 56 ? '.' : (char)('z' - j % 26);
+        memcpy(th + 228, "localhost", 10), memcpy(ph + 228, "localhost", 10);
+        snprintf(lpurl, sizeof lpurl, "socks5h://user:pass@%s:%u", ph, pp);
+        snprintf(lurl, sizeof lurl, "http://%s:%u/hello", th, port_of(s));
+        CHECK(strlen(th) == 237 && anet_proxy_parse(&px, lpurl) == ANET_OK && strlen(px.host) == 237, "a 237-byte proxy name");
+        memset(&co, 0, sizeof co);
+        co.proxy = &px;
+        anet_client_new(&c, &co);
+        for (k = 0; k < 2; k++) {
+            rc = get(c, lurl, &r, 1);
+            CHECK(rc == ANET_OK && r.status == 200 && r.body_len == 11 && r.reused == k, "a long origin through a long proxy name (request %d): %d", k + 1, rc);
+            if (!rc) anet_resp_free(&r);
+        }
+        anet_client_free(c), c = 0;
+        memset(px.host, 'a', sizeof px.host); /* no NUL: refused, nothing read past the field */
+        anet_client_new(&c, &co);
+        CHECK(get(c, lurl, &r, 1) == ANET_ERR_ARG, "a proxy host without its NUL refused");
+        anet_client_free(c), c = 0;
+        proxy_stop(&sp);
+    }
     CHECK(anet_proxy_parse(&px, "ftp://h:1") != ANET_OK && anet_proxy_parse(&px, "http://h/x") != ANET_OK, "bad proxy URLs");
     CHECK(anet_proxy_parse(&px, "socks5://h") == ANET_OK && px.port == 1080 && px.type == ANET_PROXY_SOCKS5, "the default port");
     CHECK(anet_proxy_from_env(&px, "http", "127.0.0.1") == ANET_CLOSED && anet_proxy_from_env(&px, "http", "localhost") == ANET_CLOSED, "loopback never proxied");
@@ -2478,7 +2573,7 @@ static void test_ipc_http(void) {
 #if defined(_WIN32)
     snprintf(name, sizeof name, "acuens-net-http-%u", (unsigned)(anet_now_ms() & 0xffffff));
 #else
-    snprintf(name, sizeof name, "%s/http.sock", work);
+    snprintf(name, sizeof name, "%.90s/http.sock", work);
 #endif
     if (!(s = start_server(0, 0, 0, name))) {
         CHECK(0, "an HTTP server on IPC");
@@ -2687,8 +2782,10 @@ static size_t mutate(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
             if (m && m + 16 < cap) {
                 size_t from = rnd() % m, len = 1 + rnd() % 16;
                 if (from + len > m) len = m - from;
+                uint8_t tmp[16]; /* the slice as it was before the shift: source and target may overlap */
+                memcpy(tmp, out + from, len);
                 memmove(out + at + len, out + at, m - at);
-                memcpy(out + at, out + from + (from >= at ? len : 0), len);
+                memcpy(out + at, tmp, len);
                 m += len;
             }
             break;

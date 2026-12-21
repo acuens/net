@@ -11,7 +11,7 @@
 
 typedef struct pconn {
     anet_conn c;
-    char key[400];
+    char key[600];
     anet_h2 *h2;
     uint64_t idle_since;
     int busy;
@@ -192,7 +192,8 @@ static int on_head(rstate *s, const anet_header *hs, size_t n, int status, int v
     if ((rc = set_headers(s->resp, hs, n)) != 0) return rc;
     s->follow_this = is_redirect(status) && s->redirects_left > 0 && anet_resp_header(s->resp, "location");
     ce = anet_resp_header(s->resp, "content-encoding");
-    if (ce && !s->req->raw && !s->z) {
+    /* HEAD, 1xx, 204 and 304 carry the representation's headers but never a body: nothing to inflate */
+    if (ce && !s->req->raw && !s->z && strcmp(s->method, "HEAD") && status >= 200 && status != 204 && status != 304) {
         int fmt = anet_ieq(ce, "gzip") || anet_ieq(ce, "x-gzip") ? ANET_INFLATE_GZIP : anet_ieq(ce, "deflate") ? ANET_INFLATE_AUTO : -1;
         if (fmt >= 0 && (rc = anet_inflate_new(&s->z, fmt, s->max_body)) != 0) return rc;
     }
@@ -214,14 +215,21 @@ typedef struct target {
     anet_url u;
     int tls;
     char authority[300]; /* host[:port] as for Host and :authority */
-    char key[400];
+    char key[600];       /* scheme://authority[|type proxy-host:port]: at most 535 bytes */
     const anet_proxy *proxy; /* NULL: direct */
     anet_proxy envp;
     int absolute;            /* plain HTTP through an HTTP proxy: absolute-form requests */
 } target;
 
+/* text onto the pool key, its NUL kept in room */
+static int key_put(target *t, size_t *k, const char *s, size_t n) {
+    if (n >= sizeof t->key - *k) return ANET_ERR_LIMIT;
+    memcpy(t->key + *k, s, n), *k += n;
+    return ANET_OK;
+}
+
 static int make_target(anet_client *c, const char *url, target *t) {
-    size_t n, k;
+    size_t n, k = 0;
     int rc;
     memset(t, 0, sizeof *t);
     if ((rc = anet_url_parse(&t->u, url)) != 0) return rc;
@@ -236,14 +244,19 @@ static int make_target(anet_client *c, const char *url, target *t) {
     else if (c->o.env_proxy && anet_proxy_from_env(&t->envp, t->u.scheme, t->u.host) == ANET_OK) t->proxy = &t->envp;
     if (c->o.ipc_path) t->proxy = 0;
     t->absolute = t->proxy && t->proxy->type == ANET_PROXY_HTTP && !t->tls;
-    k = strlen(t->u.scheme);
-    memcpy(t->key, t->u.scheme, k), memcpy(t->key + k, "://", 3), k += 3;
-    memcpy(t->key + k, t->authority, n), k += n;
+    if ((rc = key_put(t, &k, t->u.scheme, strlen(t->u.scheme))) != 0 || (rc = key_put(t, &k, "://", 3)) != 0 ||
+        (rc = key_put(t, &k, t->authority, n)) != 0)
+        return rc;
     if (t->proxy) {
-        size_t hl = strlen(t->proxy->host);
-        t->key[k++] = '|', t->key[k++] = (char)('0' + t->proxy->type);
-        memcpy(t->key + k, t->proxy->host, hl), k += hl;
-        t->key[k++] = ':', k += anet_u64_text(t->key + k, t->proxy->port);
+        const char *end = (const char *)memchr(t->proxy->host, 0, sizeof t->proxy->host);
+        char head[2], tail[24];
+        size_t m = 1;
+        if (!end) return ANET_ERR_ARG; /* a proxy host without its NUL */
+        head[0] = '|', head[1] = (char)('0' + t->proxy->type);
+        tail[0] = ':', m += anet_u64_text(tail + 1, t->proxy->port);
+        if ((rc = key_put(t, &k, head, 2)) != 0 || (rc = key_put(t, &k, t->proxy->host, (size_t)(end - t->proxy->host))) != 0 ||
+            (rc = key_put(t, &k, tail, m)) != 0)
+            return rc;
     }
     t->key[k] = 0;
     return ANET_OK;
@@ -857,10 +870,10 @@ int anet_client_do_many(anet_client *c, const anet_req *reqs, anet_resp *resps, 
                     s->err = prc, s->done = 1;
                 } else if (!(resps[i].url = anet_strdup(q->url))) {
                     s->err = ANET_ERR_NOMEM, s->done = 1;
-                } else if (!(hs = (anet_header *)anet_alloc((q->n_headers + 1) * sizeof *hs)) || filter_headers(q, 0, hs, q->n_headers + 1, &nh) ||
-                           (s->err = h2_submit(c, p, t, s, hs, nh)) != 0) {
-                    if (!s->err) s->err = ANET_ERR_NOMEM;
-                    s->done = 1;
+                } else if (!(hs = (anet_header *)anet_alloc((q->n_headers + 1) * sizeof *hs))) {
+                    s->err = ANET_ERR_NOMEM, s->done = 1;
+                } else if ((s->err = filter_headers(q, 0, hs, q->n_headers + 1, &nh)) != 0 || (s->err = h2_submit(c, p, t2, s, hs, nh)) != 0) {
+                    s->done = 1; /* its own target (path and query), its own error */
                 }
                 anet_free(hs), hs = 0;
                 ptr[batch++] = s;
