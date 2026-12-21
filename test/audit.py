@@ -93,13 +93,20 @@ def archive_symbols(lib, prefix):
     syms = re.findall(r"^[0-9a-fA-F]+ [TDRBCS] (\S+)$", out, re.M)
     ar = tool("ar", "llvm-ar")
     rc, members, _ = run(ar, "t", lib)
-    members = [m.strip() for m in members.replace(chr(13), "").splitlines() if m.strip()]
-    return syms, members
+    check(rc == 0, "binaries: ar t %s failed" % lib)
+    return syms, ar_members(members)
+
+
+def ar_members(listing):
+    """the object names of an `ar t` listing: no blank lines, no Darwin symbol table (__.SYMDEF, __.SYMDEF SORTED, __.SYMDEF_64)"""
+    return [m.strip() for m in listing.replace(chr(13), "").splitlines() if m.strip() and not m.strip().startswith("__.SYMDEF")]
 
 
 def audit_binaries(d, osname, cli_max, plain_max, glibc_max):
     exe = "" if osname != "windows" else ".exe"
     notes = []
+    check(ar_members("__.SYMDEF SORTED\r\nanet_url.o\n\n__.SYMDEF_64\n__.SYMDEF\natls_aead.o\n") == ["anet_url.o", "atls_aead.o"],
+          "binaries: an ar listing from macOS (cctools) is not read as its objects")
     for name, limit, plain in (("acuens-net", cli_max, False), ("acuens-net-plain", plain_max, True)):
         path = os.path.join(d, name + exe)
         if not check(os.path.isfile(path), "binaries: %s missing" % path):
