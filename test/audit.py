@@ -332,6 +332,7 @@ def audit_workflows(d):
             check(act in PINS and ref == PINS[act], "workflows: %s uses %s not pinned to the agreed commit" % (name, use))
         check("ubuntu-24.04" in t and "macos-26" in t and "windows-latest" in t, "workflows: %s runners" % name)
         check("retention-days: 1" in t and "persist-credentials: false" in t, "workflows: %s artifact retention / credentials" % name)
+        check(not re.search(r"(?i)pwsh|powershell|\.ps1\b", t), "workflows: %s uses PowerShell (bash only)" % name)
     check("all_platforms" in ci and "CC: clang" in ci and "build-plain" in ci and "AUDIT_IDENTITY: 0" in ci, "workflows: ci (Clang, the plain build, all_platforms)")
     for needle in ("Extract release highlights", "### What's changed", "### Highlights", "**Full Changelog**", "release-changelog", "path: notes",
                    "SHA256SUMS.txt", "acuens-release.json", "attest-build-provenance", "dry_run", "ANET_VERSION", "git archive", "gh release create",
@@ -346,7 +347,7 @@ def audit_workflows(d):
         parsed = "PyYAML not installed: line checks only"
     if not FAILS:
         print("audit workflows: ci.yml and release.yml start by hand only, the four actions pinned to the agreed commits, ubuntu-24.04 / "
-              "macos-26 / windows-latest, artifacts kept 1 day; release notes standard (CHANGELOG section, git log fallback, Full Changelog), "
+              "macos-26 / windows-latest, bash only (no PowerShell), artifacts kept 1 day; release notes standard (CHANGELOG section, git log fallback, Full Changelog), "
               "SHA256SUMS.txt, acuens-release.json, SLSA attestation; %s" % parsed)
 
 

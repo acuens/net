@@ -107,11 +107,12 @@ jobs:
       # The runner's MSYS2 provides a native MinGW-w64 gcc (UCRT), clang and objdump.
       - name: MinGW-w64 gcc and clang (Windows)
         if: runner.os == 'Windows'
-        shell: pwsh
         run: |
-          C:\msys64\usr\bin\pacman.exe -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-clang
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "C:\msys64\ucrt64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          pkgs=
+          [ -x /c/msys64/ucrt64/bin/gcc.exe ] || pkgs="$pkgs mingw-w64-ucrt-x86_64-gcc"
+          [ -x /c/msys64/ucrt64/bin/clang.exe ] || pkgs="$pkgs mingw-w64-ucrt-x86_64-clang"
+          if [ -n "$pkgs" ]; then /c/msys64/usr/bin/pacman.exe -Sy --noconfirm --needed $pkgs; fi
+          echo 'C:\msys64\ucrt64\bin' >> "$GITHUB_PATH"
 
       - name: Build the CLI and the library, with and without TLS
         run: |

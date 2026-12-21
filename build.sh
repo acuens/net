@@ -469,12 +469,15 @@ arm64_check() {
     local c d inc="" sys=()
     for c in clang "${CC:-}"; do
         [ -n "$c" ] && command -v "$c" >/dev/null 2>&1 && is_clang "$c" || continue
-        if ! echo '#include <stdlib.h>' | "$c" --target=aarch64-w64-mingw32 -x c -fsyntax-only - >/dev/null 2>&1; then
+        # winsock2.h, not stdlib.h: on Linux /usr/include has a stdlib.h too (glibc's), never a winsock2.h;
+        # the MinGW directories come before $d/../include for the same reason
+        if ! echo '#include <winsock2.h>' | "$c" --target=aarch64-w64-mingw32 -x c -fsyntax-only - >/dev/null 2>&1; then
             d=$(dirname "$(command -v "$c")")
-            for inc in "$d/../aarch64-w64-mingw32/include" "$d/../include" "$d/../x86_64-w64-mingw32/include"; do
-                [ -f "$inc/stdlib.h" ] && break
+            for inc in "$d/../aarch64-w64-mingw32/include" "$d/../x86_64-w64-mingw32/include" "$d/../include" \
+                /usr/aarch64-w64-mingw32/include /usr/x86_64-w64-mingw32/include /usr/share/mingw-w64/include; do
+                [ -f "$inc/winsock2.h" ] && break
             done
-            [ -f "$inc/stdlib.h" ] || { echo "audit arm64: skipped (no MinGW headers for clang)"; return 0; }
+            [ -f "$inc/winsock2.h" ] || { echo "audit arm64: skipped (no MinGW headers for clang)"; return 0; }
             if command -v cygpath >/dev/null 2>&1; then inc=$(cygpath -m "$inc"); fi
             sys=(-isystem "$inc")
         fi
