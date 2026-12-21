@@ -231,24 +231,32 @@ def server_vs_clients(pki, tls_built, curl):
         feat = subprocess.run([curl, "-V"], capture_output=True).stdout.decode("utf-8", "replace")
         if "HTTP2" in feat:
             peer = "curl " + feat.split()[1]
+            # --parallel without --parallel-immediate: curl waits for the first connection and multiplexes;
+            # -w reports each transfer's new connections, which must add up to one
+            wfmt = ["-w", "%{num_connects} %{http_version}\\n"]
+
+            def one_connection(out, n):
+                st = out.stdout.decode("ascii", "replace").split()
+                return out.returncode == 0 and len(st) == 2 * n and sum(int(x) for x in st[0::2]) == 1 and set(st[1::2]) == {"2"}, st
+
             urls = ["http://127.0.0.1:%d/blob.bin" % plain] * 6
-            out = subprocess.run([curl, "-s", "-v", "--http2-prior-knowledge", "--parallel", "--parallel-immediate"] + sum([[u, "-o", os.path.join(WORK, "c%d.bin" % i)] for i, u in enumerate(urls)], []),
+            out = subprocess.run([curl, "-s", "--http2-prior-knowledge", "--parallel"] + wfmt + sum([[u, "-o", os.path.join(WORK, "c%d.bin" % i)] for i, u in enumerate(urls)], []),
                                  capture_output=True, timeout=60)
-            err = out.stderr.decode("utf-8", "replace")
+            ok, st = one_connection(out, 6)
             whole = all(open(os.path.join(WORK, "c%d.bin" % i), "rb").read() == blob for i in range(6))
-            row(peer, "--http2-prior-knowledge, 6 streams on one connection", out.returncode == 0 and whole and err.count("Connected to") <= 2 and "HTTP/2 200" in err,
-                "rc %d, connects %d" % (out.returncode, err.count("Connected to")))
+            row(peer, "--http2-prior-knowledge, 6 streams on one connection", ok and whole, "rc %d, connects and versions %s" % (out.returncode, st))
             out = subprocess.run([curl, "-s", "--http2-prior-knowledge", "-H", "Range: bytes=5-9", "http://127.0.0.1:%d/blob.bin" % plain], capture_output=True, timeout=30)
             row(peer, "h2c Range", out.stdout == blob[5:10], len(out.stdout))
             if secure:
                 ca = os.path.join(pki, "root.pem")
-                out = subprocess.run([curl, "-s", "-v", "--http2", "--cacert", ca, "--parallel"] +
+                out = subprocess.run([curl, "-s", "-v", "--http2", "--cacert", ca, "--parallel"] + wfmt +
                                      sum([["https://localhost:%d/blob.bin" % secure, "-o", os.path.join(WORK, "t%d.bin" % i)] for i in range(4)], []),
                                      capture_output=True, timeout=60)
                 err = out.stderr.decode("utf-8", "replace")
+                ok, st = one_connection(out, 4)
                 whole = all(open(os.path.join(WORK, "t%d.bin" % i), "rb").read() == blob for i in range(4))
-                row(peer, "--http2 over TLS 1.3 (ALPN h2), 4 streams", out.returncode == 0 and whole and "ALPN: server accepted h2" in err and "TLSv1.3" in err,
-                    "rc %d" % out.returncode)
+                row(peer, "--http2 over TLS 1.3 (ALPN h2), 4 streams on one connection", ok and whole and "ALPN: server accepted h2" in err and "TLSv1.3" in err,
+                    "rc %d, connects and versions %s" % (out.returncode, st))
                 out = subprocess.run([curl, "-s", "--http1.1", "--cacert", ca, "https://localhost:%d/" % secure], capture_output=True, timeout=30)
                 row(peer, "--http1.1 over TLS 1.3", out.stdout == b"<p>acuens-net</p>", out.stdout[:60])
                 out = subprocess.run([curl, "-s", "--http2", "--cacert", os.path.join(pki, "other.pem"), "https://localhost:%d/" % secure], capture_output=True, timeout=30)
@@ -519,6 +527,9 @@ def relay(a, b):
     t.join(5)
 
 
+SEEN = []  # what the proxies did, recorded before they answer: ("CONNECT" | "absolute-form" | "socks atyp N")
+
+
 def connect_proxy(ls):
     while True:
         try:
@@ -539,12 +550,14 @@ def connect_proxy(ls):
         if line[0] == b"CONNECT":
             host, port = line[1].rsplit(b":", 1)
             t = socket.create_connection(("127.0.0.1" if host == b"localhost" else host.decode().strip("[]"), int(port)))
+            SEEN.append("CONNECT")
             c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
         else:  # absolute form: http://host:port/path
             rest = line[1][len(b"http://"):]
             hostport, path = rest.split(b"/", 1)
             host, port = hostport.rsplit(b":", 1)
             t = socket.create_connection(("127.0.0.1" if host == b"localhost" else host.decode(), int(port)))
+            SEEN.append("absolute-form")
             t.sendall(head.replace(line[1], b"/" + path, 1))
         threading.Thread(target=relay, args=(c, t), daemon=True).start()
 
@@ -589,6 +602,7 @@ def socks_proxy(ls):
                 host = socket.inet_ntop(socket.AF_INET6, exact(c, 16))
             port, = struct.unpack(">H", exact(c, 2))
             t = socket.create_connection((host, port))
+            SEEN.append("socks atyp %d" % atyp)
             c.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
             threading.Thread(target=relay, args=(c, t), daemon=True).start()
         except (EOFError, OSError):
@@ -613,8 +627,14 @@ def proxy_tests(pki, tls_built):
         for ps in schemes:
             for scheme, port, extra in targets:
                 purl = "%s://user:pa%%20ss@127.0.0.1:%d" % (ps, pport)
+                del SEEN[:]
                 rc, j = cli(["get", "%s://localhost:%d/text" % (scheme, port), "--proxy", purl] + extra)
-                row("python %s proxy" % kind, "%s through %s" % (scheme, ps), rc == 0 and j.get("body", "").encode() == TEXT, j.get("error", ""))
+                # the proxy must have carried it: a tunnel for https, absolute-form for http; socks5 sends an
+                # address resolved here (ATYP 1 or 4), socks5h the name itself (ATYP 3)
+                want = (["CONNECT"] if scheme == "https" else ["absolute-form"]) if ps == "http" else \
+                    (["socks atyp 3"] if ps == "socks5h" else ["socks atyp 1", "socks atyp 4"])
+                row("python %s proxy" % kind, "%s through %s (%s)" % (scheme, ps, " or ".join(want)),
+                    rc == 0 and j.get("body", "").encode() == TEXT and len(SEEN) == 1 and SEEN[0] in want, "%s %s" % (j.get("error", ""), SEEN))
         rc, j = cli(["get", "http://localhost:%d/text" % s.server_address[1], "--proxy", "%s://user:wrong@127.0.0.1:%d" % (schemes[0], pport)])
         if kind == "HTTP CONNECT":  # a forward proxy answers 407 itself: a response, as curl shows it
             row("python %s proxy" % kind, "wrong credentials: 407 from the proxy", rc == 0 and j.get("status") == 407, j.get("status"))
