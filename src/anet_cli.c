@@ -540,9 +540,10 @@ static int cmd_fetch(const args *a) {
     anet_resp rs;
     fetch x;
     out w, ev;
-    char err[700] = "", *ca = 0, *body = 0;
+    char err[700], *ca = 0, *body = 0; /* strings: only the first byte needs a 0, not all 700 */
     size_t bl = 0, i;
     int rc;
+    err[0] = 0;
     memset(&co, 0, sizeof co), memset(&rq, 0, sizeof rq), memset(&rs, 0, sizeof rs), memset(&x, 0, sizeof x), memset(&ev, 0, sizeof ev);
     if (tls_opts(a, &co.tls, &ca, err, sizeof err) || (a->set[O_DATAFILE] && read_all(a->str[O_DATAFILE], 256u << 20, &body, &bl, err, sizeof err))) {
         free(ca);
@@ -930,12 +931,13 @@ static int cmd_loopback(const args *a) {
     anet_server *s = 0;
     anet_client *cl = 0;
     srvctx x;
-    char *cert = 0, *key = 0, base[96], where[96] = "", url[160], err[400] = "";
+    char *cert = 0, *key = 0, base[96], where[96], url[160], err[400]; /* strings: a 0 first byte each, below */
     size_t i, nreq = a->set[O_STREAMS] ? (size_t)a->num[O_STREAMS] : a->set[O_HTTP2] ? 8 : 1;
     int rc = 0, tls = a->set[O_TLS], ipc = a->set[O_IPC], gz = a->set[O_GZIP], sse_n = -1, ws_ok = -1;
     uint64_t bytes = a->set[O_BYTES] ? (uint64_t)a->num[O_BYTES] : 1048576u, wire = 0, t0, k;
     double xfer;
     out w;
+    where[0] = err[0] = 0;
     memset(&so, 0, sizeof so), memset(&co, 0, sizeof co), memset(&x, 0, sizeof x), memset(rq, 0, sizeof rq), memset(rs, 0, sizeof rs);
     if (tls && ephemeral(&so, &co.tls, &cert, &key)) return fail(1, a->json, "loopback", anet_has_tls() ? "cannot make a certificate" : "TLS is not built in (-DANET_NO_TLS)");
     x.echo_ws = x.sse_demo = x.loop = 1, x.gzip = gz;

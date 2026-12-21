@@ -283,8 +283,10 @@ static void t_ws(rep *r) {
 }
 
 static void t_http1(rep *r) {
-    char t1[] = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n";
-    char t2[] = "GET / HTTP/1.1\r\nHost: a\r\nX: 1\r\n folded\r\n\r\n";
+    /* parsed in place, so parsed from copies: memcpy is smaller code than stack arrays filled from literals */
+    static const char T1[] = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n";
+    static const char T2[] = "GET / HTTP/1.1\r\nHost: a\r\nX: 1\r\n folded\r\n\r\n";
+    char t1[sizeof T1], t2[sizeof T2];
     static const uint8_t ch[] = "5;x=1\r\nhello\r\n0\r\n\r\n";
     anet_header hs[8];
     anet_h1_head hd;
@@ -295,6 +297,7 @@ static void t_http1(rep *r) {
     int kind, rc, c0 = r->checks;
     char got[8];
     size_t gl = 0;
+    memcpy(t1, T1, sizeof T1), memcpy(t2, T2, sizeof T2);
     ok(r, anet_h1_parse(&hd, t1, sizeof t1 - 1, 0, hs, 8) == ANET_OK && anet_h1_framing(&hd, "GET", &kind, &len) == ANET_ERR_HTTP);
     ok(r, anet_h1_parse(&hd, t2, sizeof t2 - 1, 1, hs, 8) == ANET_ERR_HTTP); /* obs-fold */
     memset(&c, 0, sizeof c);
