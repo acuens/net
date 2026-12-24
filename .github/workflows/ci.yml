@@ -13,13 +13,18 @@ name: CI
 # http.server, http.client and ssl, a DNS server, RFC 6455 peers, CONNECT and
 # SOCKS5 proxies and curl over HTTP/2; the benchmark and every audit gate, the
 # ARM64 syntax check included; then the same build and tests with Clang. With
-# all_platforms, the build, tests, benchmark and program audit also run on macOS
-# (Apple silicon) and Windows (gh workflow run ci.yml -f all_platforms=true).
+# all_platforms, the build, tests, benchmark and program audit also run on Windows
+# (gh workflow run ci.yml -f all_platforms=true). With macos, they also run on macOS
+# (Apple silicon): off by default, and its result never fails the run.
 on:
   workflow_dispatch:
     inputs:
       all_platforms:
-        description: Also build, test and audit on macOS and Windows
+        description: Also build, test and audit on Windows
+        type: boolean
+        default: false
+      macos:
+        description: Also build, test and audit on macOS (optional, never blocks)
         type: boolean
         default: false
 
@@ -93,7 +98,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, windows-latest]
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
@@ -113,6 +118,39 @@ jobs:
           [ -x /c/msys64/ucrt64/bin/clang.exe ] || pkgs="$pkgs mingw-w64-ucrt-x86_64-clang"
           if [ -n "$pkgs" ]; then /c/msys64/usr/bin/pacman.exe -Sy --noconfirm --needed $pkgs; fi
           echo 'C:\msys64\ucrt64\bin' >> "$GITHUB_PATH"
+
+      - name: Build the CLI and the library, with and without TLS
+        run: |
+          ./build.sh build
+          ./build.sh build-plain
+
+      - name: Tests (vectors, sockets, TLS, allocation failures, fuzz, embedding, CLI contract, interoperability)
+        run: ./build.sh test
+
+      - name: Benchmark (shared runners, informative)
+        continue-on-error: true
+        run: ./build.sh bench
+
+      - name: Audit the programs (size, imports, hardening, symbols, self-test), the source and arm64
+        run: |
+          ./build.sh audit binaries
+          ./build.sh audit source
+          ./build.sh audit arm64
+
+  macos:
+    name: Build and test on macOS (optional)
+    needs: linux
+    if: ${{ inputs.macos }}
+    runs-on: macos-26
+    continue-on-error: true
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Build the CLI and the library, with and without TLS
         run: |

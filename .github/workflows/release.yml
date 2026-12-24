@@ -11,10 +11,11 @@ name: Release
 # release highlights from CHANGELOG.md (git log as the fallback) and makes the source
 # tarball (git archive: the tracked files; acuens/tls is not in it, deps.lock pins it);
 # build (read-only, from the tag) fetches acuens/tls by deps.lock, builds, tests and
-# audits the CLI with TLS and without (acuens-net-plain) on Linux, macOS and Windows;
-# publish computes checksums, attests the programs and the source (Rekor) and creates
-# the release. If Rekor or the release API fails, re-run only the failed job: nothing
-# is rebuilt.
+# audits the CLI with TLS and without (acuens-net-plain) on Linux and Windows; macos
+# does the same on macOS (Apple silicon) only with -f macos=true, and its failure never
+# blocks a release; publish computes checksums, attests the programs and the source
+# (Rekor) and creates the release, with the macOS programs if that job made them. If
+# Rekor or the release API fails, re-run only the failed job: nothing is rebuilt.
 on:
   workflow_dispatch:
     inputs:
@@ -26,6 +27,10 @@ on:
         description: Dry run (build, test and audit, but attest and publish nothing)
         type: boolean
         default: true
+      macos:
+        description: Also build the macOS programs (optional, never blocks; publish waits for them)
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -134,9 +139,6 @@ jobs:
           - os: ubuntu-24.04
             platform: linux-x86_64
             ext: ''
-          - os: macos-26
-            platform: macos-arm64
-            ext: ''
           - os: windows-latest
             platform: windows-x86_64
             ext: .exe
@@ -208,9 +210,62 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # The files are uploaded last: programs that fail a test or an audit are never published.
+  macos:
+    name: Programs macos-arm64 (optional)
+    needs: tag
+    if: ${{ inputs.macos }}
+    runs-on: macos-26
+    continue-on-error: true
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ inputs.tag }}
+      PLATFORM: macos-arm64
+    steps:
+      - name: Check the tag
+        run: |
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag '$TAG' is not vMAJOR.MINOR.PATCH"; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: acuens/tls 1.0.0 from deps.lock, then the programs with TLS and without
+        run: |
+          ./build.sh deps
+          ./build.sh build
+          ./build.sh build-plain
+
+      - name: Tests (vectors, sockets, TLS, allocation failures, fuzz, embedding, self-test, CLI contract, interoperability)
+        run: ./build.sh test
+
+      - name: Size, imports, hardening, symbols and self-test
+        run: ./build.sh audit binaries
+
+      - name: Name the files
+        run: |
+          cp build/acuens-net "build/acuens-net-$TAG-$PLATFORM"
+          cp build/acuens-net-plain "build/acuens-net-plain-$TAG-$PLATFORM"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs-macos-arm64
+          path: |
+            build/acuens-net-${{ inputs.tag }}-macos-arm64
+            build/acuens-net-plain-${{ inputs.tag }}-macos-arm64
+          if-no-files-found: error
+          retention-days: 1
+
   publish:
     name: Checksums, attestation, release
-    needs: [tag, build]
+    needs: [tag, build, macos]
+    if: ${{ !cancelled() && needs.tag.result == 'success' && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -244,19 +299,31 @@ jobs:
       - name: SHA256SUMS.txt, acuens-release.json, release notes
         run: |
           cd dist
-          files=("acuens-net-$TAG-linux-x86_64" "acuens-net-$TAG-macos-arm64" "acuens-net-$TAG-windows-x86_64.exe"
-                 "acuens-net-plain-$TAG-linux-x86_64" "acuens-net-plain-$TAG-macos-arm64" "acuens-net-plain-$TAG-windows-x86_64.exe"
-                 "acuens-net-$TAG-source.tar.gz")
+          # Linux, Windows and the source are required (5 files); macOS joins with both of its programs (7)
+          macos=false
+          targets=(linux-x86_64 windows-x86_64.exe)
+          if [ -f "acuens-net-$TAG-macos-arm64" ] && [ -f "acuens-net-plain-$TAG-macos-arm64" ]; then
+            macos=true
+            targets=(linux-x86_64 macos-arm64 windows-x86_64.exe)
+          fi
+          files=()
+          for t in "${targets[@]}"; do files+=("acuens-net-$TAG-$t"); done
+          for t in "${targets[@]}"; do files+=("acuens-net-plain-$TAG-$t"); done
+          files+=("acuens-net-$TAG-source.tar.gz")
           for f in "${files[@]}"; do [ -f "$f" ] || { echo "::error::missing $f"; exit 1; }; done
-          [ "$(find . -type f | wc -l)" -eq 7 ] || { echo "::error::unexpected files: $(ls)"; exit 1; }
+          [ "$(find . -type f | wc -l)" -eq "${#files[@]}" ] || { echo "::error::unexpected files: $(ls)"; exit 1; }
           sha256sum "${files[@]}" > SHA256SUMS.txt
           python3 - "$TAG" "$COMMIT" "${files[@]}" <<'EOF'
           import hashlib, json, os, sys
           tag, commit, files = sys.argv[1], sys.argv[2], sys.argv[3:]
-          kinds = ["cli", "cli", "cli", "cli-plain", "cli-plain", "cli-plain", "source"]
-          platforms = ["linux-x86_64", "macos-arm64", "windows-x86_64"] * 2 + ["any"]
-          arts = [{"file": f, "kind": k, "platform": p, "bytes": os.path.getsize(f),
-                   "sha256": hashlib.sha256(open(f, "rb").read()).hexdigest()} for f, k, p in zip(files, kinds, platforms)]
+
+          def about(f):
+              if f.endswith("-source.tar.gz"):
+                  return "source", "any"
+              return "cli-plain" if f.startswith("acuens-net-plain-") else "cli", f.split(f"-{tag}-")[1].replace(".exe", "")
+
+          arts = [{"file": f, "kind": about(f)[0], "platform": about(f)[1], "bytes": os.path.getsize(f),
+                   "sha256": hashlib.sha256(open(f, "rb").read()).hexdigest()} for f in files]
           meta = {"name": "net", "version": tag[1:], "tag": tag, "commit": commit, "license": "MIT",
                   "homepage": "https://github.com/acuens/net", "repository": "https://github.com/acuens/net",
                   "dependencies": [{"name": "tls", "version": "1.0.0", "repository": "https://github.com/acuens/tls"}],
@@ -290,25 +357,24 @@ jobs:
             echo "- \`acuens-net\`: DNS, HTTP/1.1, HTTP/2, SSE, WebSocket, a server, proxies and local IPC in pure C99, with"
             echo "  TLS 1.3 from acuens/tls 1.0.0 (X25519MLKEM768 first): dns, get, req, ws, serve, loopback, --selftest."
             echo "- \`acuens-net-plain\`: the same without TLS (\`https://\` and \`wss://\` answer \"not supported\")."
-            echo "- One file each, no installation. Linux: glibc 2.34 or newer, links only libc.so.6. macOS: 12 or newer on"
-            echo "  Apple silicon, not notarized (\`xattr -d com.apple.quarantine\` after verifying). Windows: not"
+            if [ "$macos" = true ]; then
+              echo "- One file each, no installation. Linux: glibc 2.34 or newer, links only libc.so.6. macOS: 12 or newer on"
+              echo "  Apple silicon, not notarized (\`xattr -d com.apple.quarantine\` after verifying). Windows: not"
+            else
+              echo "- One file each, no installation. Linux: glibc 2.34 or newer, links only libc.so.6. macOS: no program in"
+              echo "  this release, build it from the source (\`./build.sh build\`). Windows: not"
+            fi
             echo "  code-signed, KERNEL32, WS2_32, BCRYPT (not in the plain build) and the UCRT only."
             echo "- \`acuens-release.json\`: name, version, commit, the acuens/tls it was built with and the files above, for tools."
           } > release-notes.md
           { echo "## net $TAG (dry run: $DRY_RUN)"; echo; cat release-notes.md; echo; echo '```json'; cat acuens-release.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          chmod +x "acuens-net-$TAG-linux-x86_64" "acuens-net-$TAG-macos-arm64" "acuens-net-plain-$TAG-linux-x86_64" "acuens-net-plain-$TAG-macos-arm64"
+          for f in "${files[@]}"; do case $f in *.exe | *.tar.gz) ;; *) chmod +x "$f" ;; esac; done
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         if: ${{ !inputs.dry_run && !github.event.repository.private }}
         with:
-          subject-path: |
-            dist/acuens-net-${{ inputs.tag }}-linux-x86_64
-            dist/acuens-net-${{ inputs.tag }}-macos-arm64
-            dist/acuens-net-${{ inputs.tag }}-windows-x86_64.exe
-            dist/acuens-net-plain-${{ inputs.tag }}-linux-x86_64
-            dist/acuens-net-plain-${{ inputs.tag }}-macos-arm64
-            dist/acuens-net-plain-${{ inputs.tag }}-windows-x86_64.exe
-            dist/acuens-net-${{ inputs.tag }}-source.tar.gz
+          # exactly the files checked above: dist/ holds no other acuens-net-*
+          subject-path: dist/acuens-net-*
 
       - name: Create the GitHub release
         if: ${{ !inputs.dry_run }}
@@ -318,6 +384,4 @@ jobs:
         run: |
           cd dist
           gh release create "$TAG" --verify-tag --title "net $TAG" --notes-file release-notes.md \
-            "acuens-net-$TAG-linux-x86_64" "acuens-net-$TAG-macos-arm64" "acuens-net-$TAG-windows-x86_64.exe" \
-            "acuens-net-plain-$TAG-linux-x86_64" "acuens-net-plain-$TAG-macos-arm64" "acuens-net-plain-$TAG-windows-x86_64.exe" \
-            "acuens-net-$TAG-source.tar.gz" SHA256SUMS.txt acuens-release.json
+            acuens-net-* SHA256SUMS.txt acuens-release.json

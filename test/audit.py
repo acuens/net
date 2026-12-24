@@ -338,6 +338,14 @@ def audit_workflows(d):
             act, _, ref = use.partition("@")
             check(act in PINS and ref == PINS[act], "workflows: %s uses %s not pinned to the agreed commit" % (name, use))
         check("ubuntu-24.04" in t and "macos-26" in t and "windows-latest" in t, "workflows: %s runners" % name)
+        # macOS runs only when asked for, in a job of its own that cannot fail the run
+        job = re.search(r"^  macos:\n((?:    .*\n|\n)+)", t, re.M)
+        job = job.group(1) if job else ""
+        check(re.search(r"^      macos:\n(?:        (?!default:).*\n)*        default: false\n", t, re.M), "workflows: %s: the input macos must default to false" % name)
+        check(all("\n    %s\n" % ln in "\n" + job for ln in ("if: ${{ inputs.macos }}", "runs-on: macos-26", "continue-on-error: true")),
+              "workflows: %s: the job macos must be optional and never block" % name)
+        check(len(re.findall(r"^[^#\n]*macos-\d", t, re.M)) == 1, "workflows: %s: a macOS runner outside the job macos" % name)
+        check(len(re.findall(r"^    continue-on-error:", t, re.M)) == 1, "workflows: %s: only the job macos may fail without failing the run" % name)
         check("retention-days: 1" in t and "persist-credentials: false" in t, "workflows: %s artifact retention / credentials" % name)
         check(not re.search(r"(?i)pwsh|powershell|\.ps1\b", t), "workflows: %s uses PowerShell (bash only)" % name)
     check("all_platforms" in ci and "CC: clang" in ci and "build-plain" in ci and "AUDIT_IDENTITY: 0" in ci, "workflows: ci (Clang, the plain build, all_platforms)")
@@ -345,6 +353,9 @@ def audit_workflows(d):
                    "SHA256SUMS.txt", "acuens-release.json", "attest-build-provenance", "dry_run", "ANET_VERSION", "git archive", "gh release create",
                    "acuens-net-plain"):
         check(needle in rel, "workflows: release.yml lacks %r" % needle)
+    for line in ("needs: [tag, build, macos]", "if: ${{ !cancelled() && needs.tag.result == 'success' && needs.build.result == 'success' }}",
+                 "if: ${{ !inputs.dry_run && !github.event.repository.private }}", "subject-path: dist/acuens-net-*", "permissions: {}"):
+        check(re.search(r"^ *%s$" % re.escape(line), rel, re.M), "workflows: release.yml lacks the line %r" % line)
     try:
         import yaml  # noqa: F401
         for t in (ci, rel):
@@ -353,8 +364,8 @@ def audit_workflows(d):
     except ImportError:
         parsed = "PyYAML not installed: line checks only"
     if not FAILS:
-        print("audit workflows: ci.yml and release.yml start by hand only, the four actions pinned to the agreed commits, ubuntu-24.04 / "
-              "macos-26 / windows-latest, bash only (no PowerShell), artifacts kept 1 day; release notes standard (CHANGELOG section, git log fallback, Full Changelog), "
+        print("audit workflows: ci.yml and release.yml start by hand only, the four actions pinned to the agreed commits, ubuntu-24.04 and "
+              "windows-latest, macos-26 only on request and never blocking, bash only (no PowerShell), artifacts kept 1 day; release notes standard (CHANGELOG section, git log fallback, Full Changelog), "
               "SHA256SUMS.txt, acuens-release.json, SLSA attestation; %s" % parsed)
 
 
