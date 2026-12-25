@@ -2492,6 +2492,100 @@ static void test_http_script(void) {
     }
 }
 
+/* a server that answers every request with the same bytes and closes a connection only after the client did */
+typedef struct fixed {
+    anet_sock *l;
+    anet_buf out;
+    int conns, stop;
+    anet_thread *t;
+} fixed;
+
+static void fixed_main(void *p) {
+    fixed *f = (fixed *)p;
+    while (!f->stop) {
+        anet_sock *c = 0;
+        int rc = ANET_OK;
+        if (anet_tcp_accept(f->l, &c, 0, 100) != ANET_OK) continue;
+        f->conns++;
+        while (!rc && !f->stop) {
+            char buf[4096];
+            size_t got = 0, n, end;
+            while (!f->stop && got < sizeof buf && anet_h1_head_end((uint8_t *)buf, got, &end) <= 0) {
+                rc = anet_tcp_read(c, buf + got, sizeof buf - got, &n, 100);
+                if (!rc) got += n;
+                else if (rc != ANET_ERR_TIMEOUT) break;
+            }
+            if (!rc) rc = anet_tcp_write(c, f->out.p, f->out.n, &n, 5000);
+        }
+        anet_tcp_close(c);
+    }
+}
+
+/* v1.0.1: whether the connection is kept is decided by the head, before the body is read over the head's bytes in the
+   connection's buffer. No body here holds a NUL: a name still pointing there runs off the heap (ASan), and in every build
+   Connection: close (or an HTTP/1.0 keep-alive) is lost. Two requests each: one connection when kept, else two */
+static void test_client_keep_alive(void) {
+    static const struct {
+        const char *what, *head;
+        size_t pad, body;
+        int chunked, keep;
+    } cases[] = {{"Content-Length, Connection: close", "HTTP/1.1 200 OK\r\nConnection: close\r\n", 0, 65536, 0, 0},
+                 {"Content-Length, kept by default", "HTTP/1.1 200 OK\r\n", 0, 65536, 0, 1},
+                 {"chunked, Connection: close, keep-alive forged in the body", "HTTP/1.1 200 OK\r\nConnection: close\r\n", 0, 65536, 1, 0},
+                 {"a head of 40 KB, kept by default", "HTTP/1.1 200 OK\r\n", 40000, 262144, 0, 1},
+                 {"a head of 40 KB, Connection: close", "HTTP/1.1 200 OK\r\nConnection: close\r\n", 40000, 262144, 0, 0},
+                 {"HTTP/1.0, Connection: keep-alive", "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\n", 0, 65536, 0, 1}};
+    static const char forged[] = "\r\nConnection: keep-alive\r\n\r\n";
+    size_t k, i;
+    for (k = 0; k < sizeof cases / sizeof *cases; k++) {
+        fixed f;
+        anet_buf body;
+        anet_client *c = 0;
+        anet_client_opts co;
+        anet_addr a;
+        char url[100], line[1001];
+        int rc = ANET_OK, turn;
+        memset(&f, 0, sizeof f), memset(&body, 0, sizeof body), memset(&co, 0, sizeof co);
+        memset(line, 'A', 1000), line[1000] = 0;
+        while (!rc && body.n < cases[k].body) {
+            if (cases[k].chunked && body.n % 5000 == 0) rc = anet_buf_put(&body, forged, sizeof forged - 1);
+            if (!rc) rc = anet_buf_put(&body, line, ANET_MIN(1000 - body.n % 1000, cases[k].body - body.n));
+        }
+        if (!rc) rc = anet_buf_str(&f.out, cases[k].head);
+        for (i = 0; !rc && i < cases[k].pad; i += 1000)
+            if ((rc = anet_buf_str(&f.out, "X-Pad: ")) == 0 && (rc = anet_buf_str(&f.out, line)) == 0) rc = anet_buf_str(&f.out, "\r\n");
+        if (!rc && cases[k].chunked) {
+            rc = anet_buf_str(&f.out, "Transfer-Encoding: chunked\r\n\r\n");
+            for (i = 0; !rc && i < body.n; i += 5000) rc = anet_chunk_put(&f.out, body.p + i, ANET_MIN(5000, body.n - i));
+            if (!rc) rc = anet_chunk_put(&f.out, 0, 0);
+        } else if (!rc && (rc = anet_buf_str(&f.out, "Content-Length: ")) == 0 && (rc = anet_buf_u64(&f.out, body.n)) == 0 &&
+                   (rc = anet_buf_str(&f.out, "\r\n\r\n")) == 0) {
+            rc = anet_buf_put(&f.out, body.p, body.n);
+        }
+        CHECK(rc == ANET_OK && !memchr(f.out.p, 0, f.out.n), "%s: the response is built, without a NUL: %d", cases[k].what, rc);
+        anet_addr_parse(&a, "127.0.0.1:0", 0);
+        anet_tcp_listen(&f.l, &a, 8);
+        anet_sock_local(f.l, &a);
+        anet_thread_start(&f.t, fixed_main, &f);
+        snprintf(url, sizeof url, "http://127.0.0.1:%u/", a.port);
+        anet_client_new(&c, &co);
+        for (turn = 0; turn < 2; turn++) {
+            anet_resp r;
+            rc = get(c, url, &r, 1);
+            CHECK(rc == ANET_OK && r.status == 200 && r.body_len == body.n && !memcmp(r.body, body.p, body.n), "%s: request %d: %d", cases[k].what, turn + 1, rc);
+            if (rc) continue;
+            CHECK(r.reused == (turn && cases[k].keep) && !r.retried, "%s: request %d: reused %d, retried %d", cases[k].what, turn + 1, r.reused, r.retried);
+            anet_resp_free(&r);
+        }
+        anet_client_free(c);
+        f.stop = 1;
+        anet_thread_join(f.t);
+        anet_tcp_close(f.l);
+        CHECK(f.conns == (cases[k].keep ? 1 : 2), "%s: %d connections", cases[k].what, f.conns);
+        anet_buf_free(&f.out), anet_buf_free(&body);
+    }
+}
+
 /* raw requests to the server: smuggling shapes get 400 and the connection closes */
 static void test_server_guards(void) {
     static const struct {
@@ -3577,6 +3671,7 @@ int main(int argc, char **argv) {
     test_http_net();
     if (getenv("LEAKDBG")) printf("after test_http_net: %ld live\n", live());
     test_http_script();
+    test_client_keep_alive();
     if (getenv("LEAKDBG")) printf("after test_http_script: %ld live\n", live());
     test_server_guards();
     test_pipeline();

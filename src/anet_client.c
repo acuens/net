@@ -475,7 +475,7 @@ static int h1_exchange(anet_client *c, pconn *p, const target *t, rstate *s, con
     for (;;) { /* 1xx heads first (100 Continue, 103 Early Hints): skipped */
         anet_h1_head hd;
         size_t len;
-        int kind;
+        int kind, ka;
         uint64_t clen;
         if ((rc = anet_conn_head(cn, c->o.max_header_bytes, &len, dl)) != 0) {
             if (rc == ANET_CLOSED) rc = ANET_ERR_IO, set_why(c, "the server closed the connection before a response", 0);
@@ -499,6 +499,7 @@ static int h1_exchange(anet_client *c, pconn *p, const target *t, rstate *s, con
             set_why(c, "response framing refused (smuggling guard)", 0);
             break;
         }
+        ka = anet_h1_keep_alive(&hd); /* now: hd points into cn->rb, and the body is read over it */
         if ((rc = on_head(s, hs, hd.n, hd.status, hd.version)) != 0) break;
         if (kind == ANET_BODY_LENGTH) {
             while (clen && !rc) {
@@ -545,7 +546,7 @@ static int h1_exchange(anet_client *c, pconn *p, const target *t, rstate *s, con
             }
         }
         if (!rc) rc = finish(s);
-        *keep = !rc && kind != ANET_BODY_CLOSE && anet_h1_keep_alive(&hd) && cn->rpos == cn->rlen;
+        *keep = !rc && kind != ANET_BODY_CLOSE && ka && cn->rpos == cn->rlen;
         break;
     }
     anet_free(hs);

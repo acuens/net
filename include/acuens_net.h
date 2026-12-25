@@ -1,5 +1,5 @@
 /*
- * acuens_net.h - acuens/net 1.0.0: networking in pure C99 with no third-party code. One static
+ * acuens_net.h - acuens/net 1.0.1: networking in pure C99 with no third-party code. One static
  * library over the operating system's sockets, and acuens/tls for TLS 1.3 (X25519MLKEM768 first):
  *
  *   Layer 0   addresses, non-blocking TCP with deadlines and Happy Eyeballs (RFC 8305), UDP, one
@@ -24,7 +24,7 @@
 extern "C" {
 #endif
 
-#define ANET_VERSION "1.0.0"
+#define ANET_VERSION "1.0.1"
 #define ANET_SCHEMA "acuens-net/1"
 
 /* ------------------------------------------------------------------ status */
@@ -440,7 +440,7 @@ typedef struct anet_client_opts { /* all zero: the defaults */
     size_t max_header_bytes;  /* the head of a response (0: 65536) */
     size_t max_headers;       /* (0: 128) */
     uint64_t max_body;        /* decoded bytes (0: 256 MiB) */
-    const char *user_agent;   /* (NULL: "acuens-net/1.0.0") */
+    const char *user_agent;   /* (NULL: "acuens-net/1.0.1") */
 } anet_client_opts;
 
 typedef struct anet_client anet_client;

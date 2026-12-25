@@ -55,7 +55,7 @@ int main(void) {
     anet_resp rs[4];
     int rc, i, errs[4];
     OK(anet_init() == ANET_OK && anet_init() == ANET_OK, "anet_init twice");
-    OK(!strcmp(ANET_VERSION, "1.0.0") && !strcmp(ANET_SCHEMA, "acuens-net/1"), "version and schema");
+    OK(!strcmp(ANET_VERSION, "1.0.1") && !strcmp(ANET_SCHEMA, "acuens-net/1"), "version and schema");
     OK(anet_selftest(rep, sizeof rep) == ANET_OK && strstr(rep, "all PASS"), "anet_selftest");
     OK(!strcmp(anet_strerror(ANET_ERR_TIMEOUT), "timed out") && anet_now_ms() > 0, "strerror, clock");
     /* the codecs */

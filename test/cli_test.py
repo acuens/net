@@ -68,7 +68,7 @@ def jrun(args, want_rc, what, command=None, cli=None, timeout=120):
         check(False, "%s: not one JSON object: %r" % (what, s[:200]))
         return {}
     check(isinstance(j, dict) and s.endswith("}\n") and s.count("\n") == 1, "%s: one object on one line" % what)
-    check(j.get("schema") == "acuens-net/1" and j.get("version") == "1.0.0", "%s: schema and version" % what)
+    check(j.get("schema") == "acuens-net/1" and j.get("version") == "1.0.1", "%s: schema and version" % what)
     if command is not None:
         check(j.get("command") == command, "%s: command %r, want %r" % (what, j.get("command"), command))
     check(j.get("ok") is (want_rc == 0), "%s: ok %r with exit %d" % (what, j.get("ok"), rc))
@@ -256,10 +256,10 @@ def main():
     # --version, --help: plain text, also after --json
     for args in (["--version"], ["--json", "--version"], ["-V"], ["--version", "--json"]):
         rc, out, err = run(args)
-        check(rc == 0 and out == b"acuens-net 1.0.0\n" and err == b"", "version %s" % args)
+        check(rc == 0 and out == b"acuens-net 1.0.1\n" and err == b"", "version %s" % args)
     for args in (["--help"], ["--json", "--help"], ["-h"], ["--help", "--json"]):
         rc, out, err = run(args)
-        check(rc == 0 and out.startswith(b"acuens-net 1.0.0") and b"usage:" in out and err == b"", "help %s" % args)
+        check(rc == 0 and out.startswith(b"acuens-net 1.0.1") and b"usage:" in out and err == b"", "help %s" % args)
     for args in (["--version", "extra"], ["--help", "extra"], ["--help", "--version"], ["--version", "--version"], ["-h", "-V"],
                  ["--help", "--unknown"], ["--version", "dns", "x"]):
         bad(args, "meta %s" % " ".join(args), "")
@@ -373,7 +373,7 @@ def main():
     j = jrun(["get", base + "/headers", "-H", "X-Custom: \u4e2d\u6587 value", "-H", "X-Two: 2", "--json"], 0, "get -H", "get")
     sent = json.loads(j.get("body", "{}"))
     check(sent.get("x-custom", "").encode("latin-1", "replace") == "\u4e2d\u6587 value".encode() and sent.get("x-two") == "2" and
-          sent.get("user-agent") == "acuens-net/1.0.0" and "gzip" in sent.get("accept-encoding", ""), "headers sent %r" % sent)
+          sent.get("user-agent") == "acuens-net/1.0.1" and "gzip" in sent.get("accept-encoding", ""), "headers sent %r" % sent)
     j = jrun(["req", "POST", base + "/echo", "--data", "\u4e2d\u6587 data", "--json"], 0, "req POST --data", "req")
     check(json.loads(j.get("body", "{}")).get("length") == len("\u4e2d\u6587 data".encode()), "POST length")
     datafile = os.path.join(w, "\u6570\u636e \u6587\u4ef6.bin")
@@ -458,7 +458,7 @@ def main():
         check(wait_port(port), "serve TLS listens")
         for v, alpn in (([], "h2"), (["--http1"], "http/1.1")):
             j = jrun(["get", "https://localhost:%d/" % port, "--ca", p("root.pem")] + v + ["--json"], 0, "https %s" % v, "get")
-            check(j.get("tls_group") == "x25519mlkem768" and j.get("alpn") == alpn and j.get("body") == "acuens-net 1.0.0\n", "https %s %r" % (v, j.get("alpn")))
+            check(j.get("tls_group") == "x25519mlkem768" and j.get("alpn") == alpn and j.get("body") == "acuens-net 1.0.1\n", "https %s %r" % (v, j.get("alpn")))
         j = jrun(["get", "https://localhost:%d/" % port, "--ca", p("other.pem"), "--json"], 1, "https with another root", "get")
         check("TLS" in j.get("error", ""), "untrusted: %r" % j.get("error"))
         j = jrun(["get", "https://localhost:%d/" % port, "--insecure", "--json"], 0, "https --insecure", "get")
@@ -496,7 +496,7 @@ def main():
     # the build without TLS
     if PLAIN:
         rc, out, err = run(["--version"], cli=PLAIN)
-        check(rc == 0 and out == b"acuens-net 1.0.0\n", "plain --version")
+        check(rc == 0 and out == b"acuens-net 1.0.1\n", "plain --version")
         j = jrun(["--selftest", "--json"], 0, "plain selftest", "selftest", cli=PLAIN)
         check(j.get("tls") is False and "all PASS" in j.get("report", ""), "plain selftest")
         j = jrun(["get", base + "/hello", "--json"], 0, "plain get", "get", cli=PLAIN)

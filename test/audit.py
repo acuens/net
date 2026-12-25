@@ -252,7 +252,7 @@ def audit_source(root):
         check(not lib or f == "src/anet_os.c" or not CLIB.search(code), "source: %s calls the C library directly (only anet_os.c and the CLI may)" % f)
         check("_GNU_SOURCE" not in text and "__int128" not in code, "source: %s defines _GNU_SOURCE or uses __int128" % f)
     h = read(os.path.join(root, "include/acuens_net.h")).decode()
-    check('#define ANET_VERSION "1.0.0"' in h and '#define ANET_SCHEMA "acuens-net/1"' in h and 'extern "C"' in h, "source: version, schema, extern C")
+    check('#define ANET_VERSION "1.0.1"' in h and '#define ANET_SCHEMA "acuens-net/1"' in h and 'extern "C"' in h, "source: version, schema, extern C")
     check("winsock" not in h.lower() and "sys/socket" not in h and "acuens_tls" not in h, "source: the public header leaks an OS or TLS header")
     for fn in ("anet_init", "anet_cleanup", "anet_set_allocator", "anet_has_tls", "anet_now_ms", "anet_selftest", "anet_strerror", "anet_addr_parse",
                "anet_addr_format", "anet_tcp_connect", "anet_tcp_connect_happy", "anet_tcp_listen", "anet_tcp_accept", "anet_tcp_read", "anet_tcp_write",

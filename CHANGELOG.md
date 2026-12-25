@@ -2,6 +2,15 @@
 
 All notable user-facing changes to this project are documented here.
 
+## v1.0.1
+
+- **Security fix in the HTTP/1.1 client**: the client decided whether to keep a connection by looking
+  at the response's headers after the body had been read over them in the same buffer. Any HTTP/1.1
+  server could answer with a body that made the client read past the end of a heap buffer (a crash),
+  or make it miss `Connection: close` and reuse the connection. The decision is now made before the
+  body is read. Everything that sends HTTP/1.1 requests with 1.0.0 is affected (`anet_client_do`,
+  `acuens-net get` and `req`): please update. HTTP/2, WebSocket and the server are not affected.
+
 ## v1.0.0
 
 - **Initial release**: networking in pure C99 with no third-party code: one static library, one
