@@ -62,7 +62,7 @@ static int field(anet_sse_parser *p) {
     int rc = ANET_OK;
     if (!n) return dispatch(p);
     if (l[0] == ':') return ANET_OK; /* a comment */
-    v = memchr(l, ':', n);
+    v = (const char *)memchr(l, ':', n);
     fl = v ? (size_t)(v - l) : n;
     if (v) {
         v++;

@@ -3,7 +3,8 @@
  * (RFC 5952, IPv4-mapped), URLs (RFC 3986 5.4), the DNS codec (and a compression loop refused),
  * inflate (gzip, zlib, raw; a decompression bomb stopped at its limit), HPACK (RFC 7541 C.4.1) and
  * strict Huffman, an HTTP/2 exchange between two sessions, SSE, WebSocket (RFC 6455 1.3 and 5.7),
- * HTTP/1.1 smuggling guards and chunked decoding, and with TLS a TLS 1.3 handshake through the bridge
+ * HTTP/1.1 smuggling guards and chunked decoding, the event loop (which one this system has, timers in
+ * their order, one cancelled, a wake-up from a thread), and with TLS a TLS 1.3 handshake through the bridge
  * in memory (an ephemeral Ed25519 certificate, ALPN h2, X25519MLKEM768, "ping" sent and read).
  */
 #include "anet_internal.h"
@@ -310,6 +311,53 @@ static void t_http1(rep *r) {
     group(r, "HTTP/1.1 (smuggling guards, chunked)", r->checks - c0);
 }
 
+typedef struct mark { /* a timer that writes its letter */
+    char *to, letter;
+} mark;
+
+static void on_mark(anet_loop *l, anet_timer_id id, void *u) {
+    const mark *m = (const mark *)u;
+    char *p = m->to + strlen(m->to);
+    (void)l, (void)id;
+    p[0] = m->letter, p[1] = 0;
+}
+
+static void waker(void *p) {
+    anet_sleep_ms(5);
+    anet_loop_wake((anet_loop *)p);
+}
+
+static void t_loop(rep *r) {
+    static const uint8_t delay[5] = {6, 0, 3, 3, 1};
+    int c0 = r->checks, i;
+    char order[8] = "", name[32] = "event loop (";
+    anet_timer_id id[5];
+    anet_thread *t = 0;
+    anet_loop *l = 0;
+    mark m[5];
+    uint64_t t0;
+    ok(r, anet_loop_new(&l, 0) == ANET_OK);
+    if (l) {
+        anet_copy(name + 12, sizeof name - 13, anet_loop_backend(l), strlen(anet_loop_backend(l)));
+        for (i = 0; i < 5; i++) {
+            m[i].to = order, m[i].letter = (char)('a' + i);
+            ok(r, anet_timer_add(l, &id[i], delay[i], 0, on_mark, &m[i]) == ANET_OK);
+        }
+        ok(r, anet_timer_cancel(l, id[4]) == ANET_OK && anet_timer_cancel(l, id[4]) == ANET_CLOSED);
+        t0 = anet_now_ms();
+        while (!strchr(order, 'a') && anet_now_ms() - t0 < 5000) anet_loop_run(l, 100);
+        ok(r, !strcmp(order, "bcda") && anet_now_ms() - t0 >= 5);
+        t0 = anet_now_ms();
+        ok(r, anet_thread_start(&t, waker, l) == ANET_OK && anet_loop_run(l, 5000) == 0 && anet_now_ms() - t0 < 4000);
+        anet_thread_join(t);
+        anet_loop_stop(l);
+        ok(r, anet_loop_run(l, 5000) == ANET_CLOSED);
+        anet_loop_free(l);
+    }
+    memcpy(name + strlen(name), ")", 2);
+    group(r, name, r->checks - c0);
+}
+
 int anet_selftest(char *report, size_t cap) {
     static char scratch[4096];
     rep r;
@@ -326,6 +374,7 @@ int anet_selftest(char *report, size_t cap) {
     t_sse(&r);
     t_ws(&r);
     t_http1(&r);
+    t_loop(&r);
 #ifndef ANET_NO_TLS
     {
         char why[200];

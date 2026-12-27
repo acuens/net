@@ -1,91 +1,42 @@
 /*
- * anet_os.c - every system call of acuens/net: sockets (non-blocking, deadlines, no SIGPIPE),
- * Happy Eyeballs, UDP, one poller for sockets and IPC handles, local IPC, clocks, entropy,
- * threads, files under a root, the hosts file and the system's DNS servers.
+ * anet_os.c - every system call of acuens/net but the event loop's (anet_loop.c): sockets
+ * (non-blocking, deadlines, no SIGPIPE), Happy Eyeballs, UDP, one poller for sockets and IPC
+ * handles, local IPC, clocks, entropy, threads, files under a root, the hosts file and the
+ * system's DNS servers.
  *
  *   Windows   Winsock 2 (WS2_32.dll), named pipes with overlapped I/O; iphlpapi.dll and
  *             advapi32.dll are loaded from System32 only when asked for DNS servers or entropy
  *   POSIX     BSD sockets, poll, AF_UNIX, pthreads; MSG_NOSIGNAL (Linux) or SO_NOSIGPIPE (macOS)
  */
-#if !defined(_WIN32)
-#if defined(__APPLE__)
-#define _DARWIN_C_SOURCE 1
-#else
-#define _XOPEN_SOURCE 700
-#endif
-#endif
-
-#include "anet_internal.h"
+#include "anet_os.h"
 
 #include <stdlib.h>
 
 #if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0601
-#endif
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <windows.h>
 #include <iphlpapi.h>
-typedef SOCKET sfd;
-#define BAD_FD INVALID_SOCKET
-#define close_fd closesocket
-#define net_err() WSAGetLastError()
 #define E_WOULD WSAEWOULDBLOCK
 #define E_PROGRESS WSAEWOULDBLOCK
 #define E_INTR WSAEINTR
-#define SEND_FLAGS 0
+typedef WSAPOLLFD pfd;
 #ifndef SIO_UDP_CONNRESET
 #define SIO_UDP_CONNRESET 0x9800000Cu
 #endif
 #else
-#include <errno.h>
-#include <fcntl.h>
-#include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
-#include <sys/socket.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
-#include <sys/types.h>
 #include <sys/un.h>
 #include <time.h>
-#include <unistd.h>
 #if defined(__APPLE__) || defined(__linux__)
 #include <sys/random.h>
 #endif
-typedef int sfd;
-#define BAD_FD (-1)
-#define close_fd close
-#define net_err() errno
 #define E_WOULD EWOULDBLOCK
 #define E_PROGRESS EINPROGRESS
 #define E_INTR EINTR
-#ifdef MSG_NOSIGNAL
-#define SEND_FLAGS MSG_NOSIGNAL
-#else
-#define SEND_FLAGS 0
+typedef struct pollfd pfd;
 #endif
-#endif
-
-struct anet_sock {
-    int kind, family, eof;
-    sfd fd;
-#if defined(_WIN32)
-    HANDLE h;                /* a pipe */
-    OVERLAPPED rov, wov, cov;
-    int connecting, connected; /* listener: ConnectNamedPipe in flight, a client is there */
-    int wpending;            /* an asynchronous write in flight (wbuf) */
-    uint8_t *wbuf;
-    size_t wlen;
-    wchar_t *name;
-#else
-    char *path;              /* an AF_UNIX listener: removed on close */
-#endif
-};
 
 void *anet_os_malloc(size_t n) { return malloc(n); }
 void anet_os_free(void *p) { free(p); }
@@ -313,7 +264,7 @@ static int net_ready(void) {
     return ANET_OK;
 }
 
-static int to_sa(const anet_addr *a, struct sockaddr_storage *ss, socklen_t *len) {
+int anet_sa_put(const anet_addr *a, struct sockaddr_storage *ss, socklen_t *len) {
     memset(ss, 0, sizeof *ss);
     if (a->family == ANET_AF_INET) {
         struct sockaddr_in *s = (struct sockaddr_in *)ss;
@@ -334,7 +285,7 @@ static int to_sa(const anet_addr *a, struct sockaddr_storage *ss, socklen_t *len
     return ANET_OK;
 }
 
-static void from_sa(const struct sockaddr_storage *ss, anet_addr *a) {
+void anet_sa_get(const struct sockaddr_storage *ss, anet_addr *a) {
     memset(a, 0, sizeof *a);
     if (ss->ss_family == AF_INET) {
         const struct sockaddr_in *s = (const struct sockaddr_in *)ss;
@@ -356,7 +307,7 @@ static void from_sa(const struct sockaddr_storage *ss, anet_addr *a) {
     }
 }
 
-static int set_nonblock(sfd fd) {
+int anet_fd_setup(sfd fd) {
 #if defined(_WIN32)
     u_long on = 1;
     SetHandleInformation((HANDLE)fd, HANDLE_FLAG_INHERIT, 0);
@@ -374,12 +325,12 @@ static int set_nonblock(sfd fd) {
 #endif
 }
 
-static void set_nodelay(sfd fd) {
+void anet_fd_nodelay(sfd fd) {
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
 }
 
-static anet_sock *sock_new(int kind, int family, sfd fd) {
+anet_sock *anet_sock_new(int kind, int family, sfd fd) {
     anet_sock *s = (anet_sock *)anet_zalloc(sizeof *s);
     if (!s) return 0;
     s->kind = kind, s->family = family, s->fd = fd;
@@ -394,7 +345,7 @@ static sfd open_fd(int family, int type, int proto) {
     if (net_ready()) return BAD_FD;
     fd = socket(family == ANET_AF_INET6 ? AF_INET6 : family == ANET_AF_INET ? AF_INET : AF_UNIX, type, proto);
     if (fd == BAD_FD) return BAD_FD;
-    if (set_nonblock(fd)) {
+    if (anet_fd_setup(fd)) {
         close_fd(fd);
         return BAD_FD;
     }
@@ -423,7 +374,7 @@ static int wait_fd(sfd fd, unsigned events, int ms) {
 #endif
 }
 
-static int connect_error(int e) {
+int anet_connect_error(int e) {
 #if defined(_WIN32)
     return e == WSAETIMEDOUT ? ANET_ERR_TIMEOUT : ANET_ERR_CONNECT;
 #else
@@ -436,11 +387,11 @@ static int connect_start(const anet_addr *a, sfd *out) {
     struct sockaddr_storage ss;
     socklen_t len;
     sfd fd;
-    int rc = to_sa(a, &ss, &len), e;
+    int rc = anet_sa_put(a, &ss, &len), e;
     *out = BAD_FD;
     if (rc) return rc;
     if ((fd = open_fd(a->family, SOCK_STREAM, IPPROTO_TCP)) == BAD_FD) return ANET_ERR_IO;
-    set_nodelay(fd);
+    anet_fd_nodelay(fd);
     if (connect(fd, (struct sockaddr *)&ss, len) == 0) {
         *out = fd;
         return ANET_OK;
@@ -451,14 +402,14 @@ static int connect_start(const anet_addr *a, sfd *out) {
         return ANET_WANT_WRITE;
     }
     close_fd(fd);
-    return connect_error(e);
+    return anet_connect_error(e);
 }
 
 static int connect_result(sfd fd) {
     int e = 0;
     socklen_t l = (socklen_t)sizeof e;
     if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&e, &l) != 0) return ANET_ERR_CONNECT;
-    return e ? connect_error(e) : ANET_OK;
+    return e ? anet_connect_error(e) : ANET_OK;
 }
 
 /* wait for any of n connecting sockets: the index of one that finished (ok or not), -1 timeout */
@@ -541,7 +492,7 @@ int anet_tcp_connect_happy(anet_sock **out, const anet_addr *to, size_t n, int t
     won:
         for (i = 0; i < started; i++)
             if ((int)i != k && fds[i] != BAD_FD) close_fd(fds[i]);
-        if (!(*out = sock_new(ANET_SK_TCP, to[k].family, fds[k]))) {
+        if (!(*out = anet_sock_new(ANET_SK_TCP, to[k].family, fds[k]))) {
             close_fd(fds[k]);
             return ANET_ERR_NOMEM;
         }
@@ -553,6 +504,20 @@ int anet_tcp_connect_happy(anet_sock **out, const anet_addr *to, size_t n, int t
     return ANET_ERR_TIMEOUT;
 }
 
+int anet_tcp_open(anet_sock **out, int family) {
+    sfd fd;
+    if (!out || (family != ANET_AF_INET && family != ANET_AF_INET6)) return ANET_ERR_ARG;
+    *out = 0;
+    if ((fd = open_fd(family, SOCK_STREAM, IPPROTO_TCP)) == BAD_FD) return ANET_ERR_IO;
+    anet_fd_nodelay(fd);
+    if (!(*out = anet_sock_new(ANET_SK_TCP, family, fd))) {
+        close_fd(fd);
+        return ANET_ERR_NOMEM;
+    }
+    (*out)->fresh = 1;
+    return ANET_OK;
+}
+
 int anet_tcp_listen(anet_sock **out, const anet_addr *bind_to, int backlog) {
     struct sockaddr_storage ss;
     socklen_t len;
@@ -560,7 +525,7 @@ int anet_tcp_listen(anet_sock **out, const anet_addr *bind_to, int backlog) {
     int one = 1, rc;
     if (!out || !bind_to) return ANET_ERR_ARG;
     *out = 0;
-    if ((rc = to_sa(bind_to, &ss, &len)) != 0) return rc;
+    if ((rc = anet_sa_put(bind_to, &ss, &len)) != 0) return rc;
     if ((fd = open_fd(bind_to->family, SOCK_STREAM, IPPROTO_TCP)) == BAD_FD) return ANET_ERR_IO;
 #if defined(_WIN32)
     setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, sizeof one);
@@ -568,15 +533,19 @@ int anet_tcp_listen(anet_sock **out, const anet_addr *bind_to, int backlog) {
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
 #endif
     if (bind_to->family == ANET_AF_INET6) {
-        static const uint8_t any[16];
+        static const uint8_t any[16] = {0};
         int v6only = memcmp(bind_to->ip, any, 16) != 0; /* [::] takes IPv4 too */
         setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&v6only, sizeof v6only);
     }
-    if (bind(fd, (struct sockaddr *)&ss, len) != 0 || listen(fd, backlog > 0 ? backlog : 128) != 0) {
+    if (backlog <= 0) backlog = 128;
+#if defined(_WIN32)
+    if (backlog > 200) backlog = -ANET_MIN(backlog, 65535); /* SOMAXCONN_HINT: more than 200 only when asked for like this */
+#endif
+    if (bind(fd, (struct sockaddr *)&ss, len) != 0 || listen(fd, backlog) != 0) {
         close_fd(fd);
         return ANET_ERR_IO;
     }
-    if (!(*out = sock_new(ANET_SK_LISTEN, bind_to->family, fd))) {
+    if (!(*out = anet_sock_new(ANET_SK_LISTEN, bind_to->family, fd))) {
         close_fd(fd);
         return ANET_ERR_NOMEM;
     }
@@ -588,19 +557,20 @@ int anet_tcp_accept(anet_sock *l, anet_sock **out, anet_addr *peer, int timeout_
     uint64_t dl = anet_deadline(timeout_ms);
     if (!l || !out || timeout_ms < 0 || l->kind != ANET_SK_LISTEN) return ANET_ERR_ARG;
     *out = 0;
+    if (l->loop) return ANET_ERR_STATE;
     for (;;) {
         socklen_t len = (socklen_t)sizeof ss;
         sfd fd = accept(l->fd, (struct sockaddr *)&ss, &len);
         int e, r;
         if (fd != BAD_FD) {
             anet_addr a;
-            from_sa(&ss, &a);
-            if (set_nonblock(fd)) {
+            anet_sa_get(&ss, &a);
+            if (anet_fd_setup(fd)) {
                 close_fd(fd);
                 return ANET_ERR_IO;
             }
-            set_nodelay(fd);
-            if (!(*out = sock_new(ANET_SK_TCP, a.family, fd))) {
+            anet_fd_nodelay(fd);
+            if (!(*out = anet_sock_new(ANET_SK_TCP, a.family, fd))) {
                 close_fd(fd);
                 return ANET_ERR_NOMEM;
             }
@@ -690,6 +660,7 @@ static int tcp_write(anet_sock *s, const void *data, size_t n, size_t *done, int
 int anet_tcp_read(anet_sock *s, void *buf, size_t cap, size_t *n, int timeout_ms) {
     if (n) *n = 0;
     if (!s || !n || (!buf && cap) || timeout_ms < 0 || s->kind != ANET_SK_TCP) return ANET_ERR_ARG;
+    if (s->loop) return ANET_ERR_STATE;
     if (!cap) return ANET_OK;
     return tcp_read(s, buf, cap, n, timeout_ms);
 }
@@ -698,6 +669,7 @@ int anet_tcp_write(anet_sock *s, const void *data, size_t n, size_t *done, int t
     size_t d;
     if (done) *done = 0;
     if (!s || (!data && n) || timeout_ms < 0 || s->kind != ANET_SK_TCP) return ANET_ERR_ARG;
+    if (s->loop) return ANET_ERR_STATE;
     return tcp_write(s, data, n, done ? done : &d, timeout_ms);
 }
 
@@ -715,7 +687,7 @@ int anet_sock_local(const anet_sock *s, anet_addr *a) {
     socklen_t len = (socklen_t)sizeof ss;
     if (!s || !a || s->kind == ANET_SK_IPC || s->kind == ANET_SK_IPC_LISTEN) return ANET_ERR_ARG;
     if (getsockname(s->fd, (struct sockaddr *)&ss, &len) != 0) return ANET_ERR_IO;
-    from_sa(&ss, a);
+    anet_sa_get(&ss, a);
     return ANET_OK;
 }
 
@@ -724,7 +696,7 @@ int anet_sock_peer(const anet_sock *s, anet_addr *a) {
     socklen_t len = (socklen_t)sizeof ss;
     if (!s || !a || s->kind != ANET_SK_TCP) return ANET_ERR_ARG;
     if (getpeername(s->fd, (struct sockaddr *)&ss, &len) != 0) return ANET_ERR_IO;
-    from_sa(&ss, a);
+    anet_sa_get(&ss, a);
     return ANET_OK;
 }
 
@@ -744,7 +716,7 @@ int anet_udp_open(anet_sock **out, int family) {
         WSAIoctl(fd, SIO_UDP_CONNRESET, &off, sizeof off, NULL, 0, &got, NULL, NULL); /* no WSAECONNRESET from ICMP */
     }
 #endif
-    if (!(*out = sock_new(ANET_SK_UDP, family, fd))) {
+    if (!(*out = anet_sock_new(ANET_SK_UDP, family, fd))) {
         close_fd(fd);
         return ANET_ERR_NOMEM;
     }
@@ -756,7 +728,7 @@ int anet_udp_bind(anet_sock *s, const anet_addr *a) {
     socklen_t len;
     int rc;
     if (!s || !a || s->kind != ANET_SK_UDP || a->family != s->family) return ANET_ERR_ARG;
-    if ((rc = to_sa(a, &ss, &len)) != 0) return rc;
+    if ((rc = anet_sa_put(a, &ss, &len)) != 0) return rc;
     return bind(s->fd, (struct sockaddr *)&ss, len) ? ANET_ERR_IO : ANET_OK;
 }
 
@@ -766,7 +738,8 @@ int anet_udp_send(anet_sock *s, const void *data, size_t n, const anet_addr *to)
     int rc;
     long w;
     if (!s || !to || (!data && n) || s->kind != ANET_SK_UDP || to->family != s->family || n > 65507) return ANET_ERR_ARG;
-    if ((rc = to_sa(to, &ss, &len)) != 0) return rc;
+    if (s->loop) return ANET_ERR_STATE;
+    if ((rc = anet_sa_put(to, &ss, &len)) != 0) return rc;
     w = (long)sendto(s->fd, (const char *)data, n, SEND_FLAGS, (struct sockaddr *)&ss, len);
     if (w < 0) return would_block(net_err()) ? ANET_WANT_WRITE : ANET_ERR_IO;
     return (size_t)w == n ? ANET_OK : ANET_ERR_IO;
@@ -776,6 +749,7 @@ int anet_udp_recv(anet_sock *s, void *buf, size_t cap, size_t *n, anet_addr *fro
     uint64_t dl = anet_deadline(timeout_ms);
     if (n) *n = 0;
     if (!s || !buf || !n || s->kind != ANET_SK_UDP || timeout_ms < 0) return ANET_ERR_ARG;
+    if (s->loop) return ANET_ERR_STATE;
     for (;;) {
         struct sockaddr_storage ss;
         socklen_t len = (socklen_t)sizeof ss;
@@ -783,7 +757,7 @@ int anet_udp_recv(anet_sock *s, void *buf, size_t cap, size_t *n, anet_addr *fro
         int e, r;
         if (got >= 0) {
             *n = (size_t)got;
-            if (from) from_sa(&ss, from);
+            if (from) anet_sa_get(&ss, from);
             return ANET_OK;
         }
         e = net_err();
@@ -808,34 +782,39 @@ void anet_udp_close(anet_sock *s) { anet_sock_close(s); }
 
 #if defined(_WIN32)
 
-static wchar_t *pipe_name(const char *name) {
+static WCHAR *pipe_name(const char *name) {
     static const char pre[] = "\\\\.\\pipe\\";
     size_t n = strlen(name), pl = strncmp(name, pre, 9) ? 9 : 0, i;
     int wn;
-    wchar_t *w;
+    WCHAR *w;
     if (!n || n > 240) return 0;
     for (i = 0; i < n; i++)
         if ((unsigned char)name[i] < 0x20 || (pl && (name[i] == '\\' || name[i] == '/'))) return 0;
     if ((wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, (int)n, NULL, 0)) <= 0) return 0;
-    if (!(w = (wchar_t *)anet_alloc(((size_t)wn + pl + 1) * sizeof *w))) return 0;
-    for (i = 0; i < pl; i++) w[i] = (wchar_t)pre[i];
+    if (!(w = (WCHAR *)anet_alloc(((size_t)wn + pl + 1) * sizeof *w))) return 0;
+    for (i = 0; i < pl; i++) w[i] = (WCHAR)pre[i];
     MultiByteToWideChar(CP_UTF8, 0, name, (int)n, w + pl, wn);
     w[pl + (size_t)wn] = 0;
     return w;
 }
 
-static HANDLE pipe_instance(const wchar_t *name, int first) {
+static HANDLE pipe_instance(const WCHAR *name, int first) {
     return CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
                             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | 0x00000008 /* PIPE_REJECT_REMOTE_CLIENTS */,
                             PIPE_UNLIMITED_INSTANCES, 65536, 65536, 0, NULL);
 }
 
-static int pipe_events(anet_sock *s) {
-    if (!(s->rov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL))) return ANET_ERR_IO;
-    if (!(s->wov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL))) return ANET_ERR_IO;
-    if (!(s->cov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL))) return ANET_ERR_IO;
-    return ANET_OK;
+/* The event of an OVERLAPPED with its lowest bit set (the system ignores the bit in every other
+   use): an operation with it never queues a packet to the completion port its pipe may have joined. */
+static int event_of(OVERLAPPED *ov) {
+    HANDLE h = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (h) ov->hEvent = (HANDLE)((ULONG_PTR)h | 1);
+    return h ? ANET_OK : ANET_ERR_IO;
 }
+
+static int pipe_events(anet_sock *s) { return event_of(&s->rov) || event_of(&s->wov) || event_of(&s->cov) ? ANET_ERR_IO : ANET_OK; }
+
+static int pipe_wdone(anet_sock *s, int ms);
 
 static int listen_next(anet_sock *s) {
     HANDLE ev = s->cov.hEvent;
@@ -849,6 +828,7 @@ static int listen_next(anet_sock *s) {
     }
     switch (GetLastError()) {
     case ERROR_IO_PENDING: s->connecting = 1; return ANET_OK;
+    case ERROR_NO_DATA: /* a client that came and went: accepted, then at its end */
     case ERROR_PIPE_CONNECTED: s->connected = 1; return ANET_OK;
     default: return ANET_ERR_IO;
     }
@@ -879,7 +859,7 @@ int anet_ipc_listen(anet_sock **out, const char *name) {
     anet_sock *s;
     if (!out || !name) return ANET_ERR_ARG;
     *out = 0;
-    if (!(s = sock_new(ANET_SK_IPC_LISTEN, 0, BAD_FD))) return ANET_ERR_NOMEM;
+    if (!(s = anet_sock_new(ANET_SK_IPC_LISTEN, 0, BAD_FD))) return ANET_ERR_NOMEM;
     if (!(s->name = pipe_name(name))) {
         anet_free(s);
         return ANET_ERR_ARG;
@@ -905,15 +885,10 @@ static int listener_ready(anet_sock *l, int ms) {
     return 0;
 }
 
-int anet_ipc_accept(anet_sock *l, anet_sock **out, int timeout_ms) {
+int anet_pipe_take(anet_sock *l, anet_sock **out) {
     anet_sock *s;
     HANDLE h;
-    uint64_t dl = anet_deadline(timeout_ms);
-    if (!l || !out || l->kind != ANET_SK_IPC_LISTEN || timeout_ms < 0) return ANET_ERR_ARG;
-    *out = 0;
-    while (!listener_ready(l, anet_left(dl)))
-        if (!anet_left(dl)) return timeout_ms ? ANET_ERR_TIMEOUT : ANET_WANT_READ;
-    if (!(s = sock_new(ANET_SK_IPC, 0, BAD_FD)) || pipe_events(s)) {
+    if (!(s = anet_sock_new(ANET_SK_IPC, 0, BAD_FD)) || pipe_events(s)) {
         if (s) pipe_free(s);
         return ANET_ERR_NOMEM;
     }
@@ -921,15 +896,39 @@ int anet_ipc_accept(anet_sock *l, anet_sock **out, int timeout_ms) {
         pipe_free(s);
         return ANET_ERR_IO;
     }
-    s->h = l->h; /* the connected instance becomes the stream, a new one listens */
-    l->h = h;
-    listen_next(l);
+    s->h = l->h, s->port = l->port; /* the connected instance becomes the stream, a new one listens */
+    l->h = h, l->port = 0;
     *out = s;
     return ANET_OK;
 }
 
+int anet_pipe_quiet(anet_sock *s) {
+    DWORD got;
+    if (s->kind == ANET_SK_IPC && !pipe_wdone(s, 0)) return ANET_ERR_STATE;
+    if (s->connecting) { /* a client that comes meanwhile is found by the next ConnectNamedPipe */
+        CancelIoEx(s->h, &s->cov);
+        GetOverlappedResult(s->h, &s->cov, &got, TRUE);
+        s->connecting = 0;
+    }
+    return ANET_OK;
+}
+
+void anet_pipe_listen(anet_sock *l) { listen_next(l); }
+
+int anet_ipc_accept(anet_sock *l, anet_sock **out, int timeout_ms) {
+    int rc;
+    uint64_t dl = anet_deadline(timeout_ms);
+    if (!l || !out || l->kind != ANET_SK_IPC_LISTEN || timeout_ms < 0) return ANET_ERR_ARG;
+    *out = 0;
+    if (l->loop) return ANET_ERR_STATE;
+    while (!listener_ready(l, anet_left(dl)))
+        if (!anet_left(dl)) return timeout_ms ? ANET_ERR_TIMEOUT : ANET_WANT_READ;
+    if ((rc = anet_pipe_take(l, out)) == ANET_OK) listen_next(l);
+    return rc;
+}
+
 int anet_ipc_connect(anet_sock **out, const char *name, int timeout_ms) {
-    wchar_t *w;
+    WCHAR *w;
     HANDLE h = INVALID_HANDLE_VALUE;
     anet_sock *s;
     uint64_t dl = anet_deadline(timeout_ms);
@@ -948,7 +947,7 @@ int anet_ipc_connect(anet_sock **out, const char *name, int timeout_ms) {
         WaitNamedPipeW(w, (DWORD)ANET_MIN(anet_left(dl), 50));
     }
     anet_free(w);
-    if (!(s = sock_new(ANET_SK_IPC, 0, BAD_FD)) || pipe_events(s)) {
+    if (!(s = anet_sock_new(ANET_SK_IPC, 0, BAD_FD)) || pipe_events(s)) {
         CloseHandle(h);
         if (s) pipe_free(s);
         return ANET_ERR_NOMEM;
@@ -1101,7 +1100,7 @@ int anet_ipc_listen(anet_sock **out, const char *name) {
         return ANET_ERR_IO;
     }
     chmod(name, 0600);
-    if (!(s = sock_new(ANET_SK_IPC_LISTEN, 0, fd)) || !(s->path = anet_strdup(name))) {
+    if (!(s = anet_sock_new(ANET_SK_IPC_LISTEN, 0, fd)) || !(s->path = anet_strdup(name))) {
         if (s) anet_free(s);
         close_fd(fd);
         unlink(name);
@@ -1115,15 +1114,16 @@ int anet_ipc_accept(anet_sock *l, anet_sock **out, int timeout_ms) {
     uint64_t dl = anet_deadline(timeout_ms);
     if (!l || !out || l->kind != ANET_SK_IPC_LISTEN || timeout_ms < 0) return ANET_ERR_ARG;
     *out = 0;
+    if (l->loop) return ANET_ERR_STATE;
     for (;;) {
         sfd fd = accept(l->fd, NULL, NULL);
         int r;
         if (fd != BAD_FD) {
-            if (set_nonblock(fd)) {
+            if (anet_fd_setup(fd)) {
                 close_fd(fd);
                 return ANET_ERR_IO;
             }
-            if (!(*out = sock_new(ANET_SK_IPC, 0, fd))) {
+            if (!(*out = anet_sock_new(ANET_SK_IPC, 0, fd))) {
                 close_fd(fd);
                 return ANET_ERR_NOMEM;
             }
@@ -1160,7 +1160,7 @@ int anet_ipc_connect(anet_sock **out, const char *name, int timeout_ms) {
             return rc;
         }
     }
-    if (!(*out = sock_new(ANET_SK_IPC, 0, fd))) {
+    if (!(*out = anet_sock_new(ANET_SK_IPC, 0, fd))) {
         close_fd(fd);
         return ANET_ERR_NOMEM;
     }
@@ -1172,6 +1172,7 @@ int anet_ipc_connect(anet_sock **out, const char *name, int timeout_ms) {
 int anet_ipc_read(anet_sock *s, void *buf, size_t cap, size_t *n, int timeout_ms) {
     if (n) *n = 0;
     if (!s || !n || (!buf && cap) || timeout_ms < 0 || s->kind != ANET_SK_IPC) return ANET_ERR_ARG;
+    if (s->loop) return ANET_ERR_STATE;
     if (!cap) return ANET_OK;
 #if defined(_WIN32)
     return pipe_read(s, buf, cap, n, timeout_ms);
@@ -1184,6 +1185,7 @@ int anet_ipc_write(anet_sock *s, const void *data, size_t n, size_t *done, int t
     size_t d;
     if (done) *done = 0;
     if (!s || (!data && n) || timeout_ms < 0 || s->kind != ANET_SK_IPC) return ANET_ERR_ARG;
+    if (s->loop) return ANET_ERR_STATE;
 #if defined(_WIN32)
     return pipe_write(s, data, n, done ? done : &d, timeout_ms);
 #else
@@ -1204,7 +1206,7 @@ int anet_sock_write(anet_sock *s, const void *data, size_t n, size_t *done, int 
 }
 
 void anet_sock_close(anet_sock *s) {
-    if (!s) return;
+    if (!s || s->loop) return; /* attached: anet_loop_close */
 #if defined(_WIN32)
     if (s->kind == ANET_SK_IPC || s->kind == ANET_SK_IPC_LISTEN) {
         pipe_free(s);
@@ -1275,7 +1277,7 @@ int anet_poll(anet_pollfd *fds, size_t n, int timeout_ms) {
 #endif
             m++;
     }
-    if (m > 64 && !(p = (void *)anet_alloc(m * sizeof *p))) return ANET_ERR_NOMEM;
+    if (m > 64 && !(p = (pfd *)anet_alloc(m * sizeof *p))) return ANET_ERR_NOMEM;
     for (;;) {
         size_t j = 0;
         int slice = anet_left(dl);
@@ -1340,6 +1342,19 @@ int anet_sock_readable_now(anet_sock *s) {
     return anet_poll(&p, 1, 0) != 0;
 }
 
+/* room for n descriptors, as far as the hard limit allows (the CLI's benchmark and the tests) */
+void anet_os_fd_room(unsigned n) {
+#if defined(_WIN32)
+    (void)n;
+#else
+    struct rlimit r;
+    if (getrlimit(RLIMIT_NOFILE, &r) == 0 && r.rlim_cur != RLIM_INFINITY && r.rlim_cur < n) {
+        r.rlim_cur = r.rlim_max == RLIM_INFINITY || r.rlim_max >= n ? (rlim_t)n : r.rlim_max;
+        setrlimit(RLIMIT_NOFILE, &r);
+    }
+#endif
+}
+
 /* ------------------------------------------------------------------ files */
 
 #define FILE_MAX_PATH 4096
@@ -1350,41 +1365,41 @@ struct anet_file {
     HANDLE h;
 };
 
-static wchar_t *wide(const char *s) {
+static WCHAR *wide(const char *s) {
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0);
-    wchar_t *w;
+    WCHAR *w;
     if (n <= 0 || n > FILE_MAX_PATH) return 0;
-    if (!(w = (wchar_t *)anet_alloc((size_t)n * sizeof *w))) return 0;
+    if (!(w = (WCHAR *)anet_alloc((size_t)n * sizeof *w))) return 0;
     MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n);
     return w;
 }
 
-static HANDLE open_any(const wchar_t *w) {
+static HANDLE open_any(const WCHAR *w) {
     return CreateFileW(w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS,
                        NULL);
 }
 
-static DWORD final_path(HANDLE h, wchar_t *buf, DWORD cap) {
+static DWORD final_path(HANDLE h, WCHAR *buf, DWORD cap) {
     DWORD n = GetFinalPathNameByHandleW(h, buf, cap, 0 /* FILE_NAME_NORMALIZED | VOLUME_NAME_DOS */);
     return n && n < cap ? n : 0;
 }
 
-static int weq(const wchar_t *a, const wchar_t *b, size_t n) {
+static int weq(const WCHAR *a, const WCHAR *b, size_t n) {
     size_t i;
     for (i = 0; i < n; i++) {
-        wchar_t x = a[i], y = b[i];
-        if (x >= 'A' && x <= 'Z') x = (wchar_t)(x + 32);
-        if (y >= 'A' && y <= 'Z') y = (wchar_t)(y + 32);
+        WCHAR x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x = (WCHAR)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (WCHAR)(y + 32);
         if (x != y) return 0;
     }
     return 1;
 }
 
 int anet_file_open(anet_file **out, const char *root, const char *rel, uint64_t *size, int *kind) {
-    wchar_t *rp, *fp;
+    WCHAR *rp, *fp;
     size_t rl = strlen(root), ll = strlen(rel), i;
     char *full;
-    wchar_t *w;
+    WCHAR *w;
     HANDLE hr, h;
     DWORD rn, fn;
     BY_HANDLE_FILE_INFORMATION fi;
@@ -1393,7 +1408,7 @@ int anet_file_open(anet_file **out, const char *root, const char *rel, uint64_t 
     if (!rl || rl + ll + 2 > FILE_MAX_PATH) return ANET_ERR_LIMIT;
     for (i = 0; i < ll; i++)
         if (rel[i] == ':' || rel[i] == '\\' || (unsigned char)rel[i] < 0x20) return ANET_ERR_ARG; /* no streams, drives or devices */
-    if (!(rp = (wchar_t *)anet_alloc(2 * FILE_MAX_PATH * sizeof *rp))) return ANET_ERR_NOMEM;
+    if (!(rp = (WCHAR *)anet_alloc(2 * FILE_MAX_PATH * sizeof *rp))) return ANET_ERR_NOMEM;
     fp = rp + FILE_MAX_PATH;
     if (!(full = (char *)anet_alloc(rl + ll + 2))) {
         anet_free(rp);
@@ -1462,7 +1477,7 @@ void anet_file_close(anet_file *f) {
 }
 
 int anet_os_read_file(const char *path, size_t max, char **data, size_t *len) {
-    wchar_t *w = wide(path);
+    WCHAR *w = wide(path);
     HANDLE h;
     LARGE_INTEGER sz;
     char *b;
@@ -1547,7 +1562,7 @@ int anet_os_dns_servers(anet_addr *out, size_t max, size_t *n) {
                 for (d = a->FirstDnsServerAddress; d; d = d->Next) {
                     anet_addr x;
                     if (!d->Address.lpSockaddr) continue;
-                    from_sa((const struct sockaddr_storage *)(const void *)d->Address.lpSockaddr, &x);
+                    anet_sa_get((const struct sockaddr_storage *)(const void *)d->Address.lpSockaddr, &x);
                     if (!x.family) continue;
                     x.port = 53;
                     add_server(out, max, n, &x);

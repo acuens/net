@@ -3,7 +3,7 @@
  * alone, no source of the library in sight. The same file links against libacuens_net.a with
  * libacuens_tls.a and against libacuens_net_plain.a: it asks anet_has_tls which one it got. A
  * server in its own thread answers a client over HTTP/1.1 and HTTP/2, a WebSocket echoes, local IPC
- * and UDP carry bytes, and the Sans-I/O codecs run on known answers.
+ * and UDP carry bytes, an event loop connects to itself, and the Sans-I/O codecs run on known answers.
  */
 #include "acuens_net.h"
 
@@ -43,6 +43,61 @@ static int on_sse(void *ctx, const anet_sse_event *ev) {
     return 0;
 }
 
+/* an event loop: a client and an accepted connection in it, "loop" from one to the other, a timer */
+static struct {
+    anet_loop_handle client, server;
+    char buf[16];
+    int beats, closed;
+} L;
+
+static void on_beat(anet_loop *l, anet_timer_id id, void *u) { (void)l, (void)id, (void)u, L.beats++; }
+static void on_closed(anet_loop *l, anet_loop_handle h, void *u) { (void)l, (void)h, (void)u, L.closed++; }
+static void on_read(anet_loop *l, anet_loop_op op, int status, size_t n, void *u) {
+    (void)op, (void)u;
+    OK(status == ANET_OK && n == 4 && !memcmp(L.buf, "loop", 4), "bytes through the loop");
+    anet_loop_close(l, L.server, on_closed, 0);
+}
+static void on_accept(anet_loop *l, anet_loop_op op, int status, anet_sock *k, const anet_addr *peer, void *u) {
+    (void)op, (void)u;
+    OK(status == ANET_OK && peer->family == ANET_AF_INET && anet_loop_attach(l, k, &L.server) == ANET_OK, "accepted");
+    OK(anet_loop_read(l, L.server, L.buf, sizeof L.buf, 0, on_read, 0) == ANET_OK, "a read");
+}
+static void on_connect(anet_loop *l, anet_loop_op op, int status, void *u) {
+    static const anet_io_cb none = 0;
+    (void)op, (void)u;
+    OK(status == ANET_OK && anet_loop_write(l, L.client, "loop", 4, 0, none, 0) == ANET_ERR_ARG, "connected");
+}
+static void on_wrote(anet_loop *l, anet_loop_op op, int status, size_t n, void *u) {
+    (void)op, (void)u;
+    OK(status == ANET_OK && n == 4, "written");
+    anet_loop_close(l, L.client, on_closed, 0);
+}
+
+static void event_loop(void) {
+    anet_loop *l = 0;
+    anet_sock *k = 0;
+    anet_loop_handle lh = 0;
+    anet_loop_stats st;
+    anet_addr a;
+    int i, wrote = 0;
+    OK(anet_loop_new(&l, 0) == ANET_OK && anet_loop_backend(l)[0], "an event loop");
+    if (!l) return;
+    anet_addr_parse(&a, "127.0.0.1:0", 0);
+    OK(anet_tcp_listen(&k, &a, 8) == ANET_OK && anet_sock_local(k, &a) == ANET_OK && anet_loop_attach(l, k, &lh) == ANET_OK, "a listener in it");
+    OK(anet_loop_accept(l, lh, 0, on_accept, 0) == ANET_OK && anet_timer_add(l, 0, 1, 1, on_beat, 0) == ANET_OK, "an accept, a timer");
+    OK(anet_tcp_open(&k, a.family) == ANET_OK && anet_loop_attach(l, k, &L.client) == ANET_OK && anet_loop_connect(l, L.client, &a, 0, on_connect, 0) == ANET_OK, "a client");
+    for (i = 0; i < 2000 && (L.closed < 2 || L.beats < 3); i++) {
+        if (anet_loop_run(l, 100) < 0) break;
+        if (!wrote && anet_loop_write(l, L.client, "loop", 4, 0, on_wrote, 0) == ANET_OK) wrote = 1; /* ANET_ERR_STATE until it is connected */
+    }
+    anet_loop_stats_get(l, &st);
+    OK(L.closed == 2 && L.beats >= 3 && st.handles == 1 && st.timers == 1 && !st.in_flight_ops, "both ends closed, the timer goes on");
+    OK(anet_loop_wake(l) == ANET_OK, "a wake-up");
+    anet_loop_stop(l);
+    OK(anet_loop_run(l, 1000) == ANET_CLOSED, "stopped");
+    anet_loop_free(l);
+}
+
 int main(void) {
     char rep[4096], url[128], where[64];
     anet_url u;
@@ -55,7 +110,7 @@ int main(void) {
     anet_resp rs[4];
     int rc, i, errs[4];
     OK(anet_init() == ANET_OK && anet_init() == ANET_OK, "anet_init twice");
-    OK(!strcmp(ANET_VERSION, "1.0.1") && !strcmp(ANET_SCHEMA, "acuens-net/1"), "version and schema");
+    OK(!strcmp(ANET_VERSION, "1.1.0") && !strcmp(ANET_SCHEMA, "acuens-net/1"), "version and schema");
     OK(anet_selftest(rep, sizeof rep) == ANET_OK && strstr(rep, "all PASS"), "anet_selftest");
     OK(!strcmp(anet_strerror(ANET_ERR_TIMEOUT), "timed out") && anet_now_ms() > 0, "strerror, clock");
     /* the codecs */
@@ -128,6 +183,7 @@ int main(void) {
            "UDP");
         anet_udp_close(u1), anet_udp_close(u2);
     }
+    event_loop();
     anet_cleanup();
     anet_cleanup();
     printf("embed_test (%s): %d checks, %s\n", anet_has_tls() ? "libacuens_net.a + libacuens_tls.a" : "libacuens_net_plain.a", checks,

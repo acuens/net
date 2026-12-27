@@ -1,8 +1,8 @@
 /*
  * anet_internal.h - what the sources of acuens/net share and the public header does not show:
- * buffers and strings, the operating system layer (anet_os.c), the TLS bridge (anet_tls.c, absent
- * with -DANET_NO_TLS), blocking client streams (anet_conn.c), and the Sans-I/O pieces of HTTP/1.1
- * and WebSocket. Every global symbol is anet_*.
+ * buffers and strings, the operating system layer (anet_os.c, anet_loop.c), the TLS bridge
+ * (anet_tls.c, absent with -DANET_NO_TLS), blocking client streams (anet_conn.c), and the
+ * Sans-I/O pieces of HTTP/1.1 and WebSocket. Every global symbol is anet_*.
  */
 #ifndef ANET_INTERNAL_H
 #define ANET_INTERNAL_H
@@ -92,7 +92,9 @@ void anet_mutex_free(anet_mutex *m);
 int anet_sock_kind(const anet_sock *s);
 /* 1 when the stream has bytes or an end waiting (a pooled connection gone stale) */
 int anet_sock_readable_now(anet_sock *s);
-/* tests: a socket's start of a non-blocking connect, finished by anet_tcp_connect_happy */
+void anet_os_fd_room(unsigned n); /* POSIX: raise the soft limit of open descriptors to n where allowed */
+extern int anet_loop_prefer;      /* tests: the backend ANET_LOOP_AUTO means instead of its own choice (0) */
+const char *anet_server_backend(const anet_server *s); /* the event loop below a server: "iocp", "io_uring", "epoll", "kqueue" */
 
 /* ------------------------------------------------------------------ TLS (anet_tls.c) */
 

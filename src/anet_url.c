@@ -133,7 +133,7 @@ int anet_url_parse(anet_url *u, const char *s) {
         }
         h = a;
         if (*h == '[') {
-            const char *rb = memchr(h, ']', (size_t)(e - h));
+            const char *rb = (const char *)memchr(h, ']', (size_t)(e - h));
             anet_addr ad;
             char tmp[64];
             if (!rb || (size_t)(rb - h - 1) >= sizeof tmp) return ANET_ERR_ARG;

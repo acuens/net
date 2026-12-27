@@ -1,6 +1,6 @@
 ---
 name: acuens-net
-description: Query DNS servers, make HTTP/1.1 and HTTP/2 requests (HTTPS with TLS 1.3, post-quantum X25519MLKEM768 first), read SSE streams, talk WebSocket, serve files over HTTP/HTTPS/h2, and test proxies and local IPC with acuens/net, pure C99 with no libcurl, OpenSSL, WinHTTP or zlib, from the command line or C. Use it to fetch a URL as JSON, stream an LLM API's server-sent events, POST a file, check that an origin speaks h2 or TLS 1.3, go through an HTTP CONNECT or SOCKS5 proxy, resolve A/AAAA/CNAME/TXT/SRV/PTR records against a chosen server, serve a directory with ranges, or embed a pooled HTTP/2 client, an HTTP server, a WebSocket peer or a Sans-I/O DNS / HPACK / inflate codec in a C program.
+description: Query DNS servers, make HTTP/1.1 and HTTP/2 requests (HTTPS with TLS 1.3, post-quantum X25519MLKEM768 first), read SSE streams, talk WebSocket, serve files over HTTP/HTTPS/h2, and test proxies and local IPC with acuens/net, pure C99 with no libcurl, OpenSSL, WinHTTP or zlib, from the command line or C. Use it to fetch a URL as JSON, stream an LLM API's server-sent events, POST a file, check that an origin speaks h2 or TLS 1.3, go through an HTTP CONNECT or SOCKS5 proxy, resolve A/AAAA/CNAME/TXT/SRV/PTR records against a chosen server, serve a directory with ranges, or embed a pooled HTTP/2 client, an HTTP server, a WebSocket peer, an event loop (IOCP, io_uring, epoll, kqueue) or a Sans-I/O DNS / HPACK / inflate codec in a C program.
 ---
 
 # DNS, HTTP, SSE, WebSocket and a server with acuens/net
@@ -59,14 +59,15 @@ acuens-net --selftest --json                                      # run this fir
   (the client's resolver does: IP literals, `localhost`, hosts, then the servers).
 - `ws`: `url`, `sent`, `received`, `received_type` (`"text"`, `"binary"`), `close_code`.
 - `serve`: runs until Ctrl+C, SIGTERM or `--max-requests`, then prints `listening`, `tls`, `http2`,
-  `served`. Routes: `/` a banner, `/echo` the request as JSON (`method`, `target`, `http_version`,
+  `served`, `loop_backend` (`"iocp"`, `"io_uring"`, `"epoll"` or `"kqueue"`). Routes: `/` a banner, `/echo` the request as JSON (`method`, `target`, `http_version`,
   `tls`, `headers`, `body_length`, `body_crc32`), `/bytes?n=N` N pattern bytes (N up to 16 MiB), `/sse?n=N` with
   `--sse-demo`, `/ws` with `--echo-ws`, files under `--dir` (Range, HEAD, index.html, no `..`).
 - `loopback`: `transport`, `endpoint`, `tls_group`, `tls_cipher`, `http_version`, `alpn`, `streams`,
   `bytes_each`, `verified`, `gzip`, `wire_bytes`, `sse_events`, `ws_echo`, `transfer_ms`,
   `throughput_mb_s`. It needs nothing but the loopback interface.
 - `--selftest`: `tls` and `report` (known answers for every layer). `--bench`: `inflate_mb_s`,
-  `http1_requests_s`, `h2_requests_s`, `tls_handshakes_s`.
+  `http1_requests_s`, `h2_requests_s`, `tls_handshakes_s`, and of the event loop `loop_backend`,
+  `loop_timers_s`, `loop_connects_s`, `loop_mb_s`.
 
 ## What fails, and why
 
@@ -110,11 +111,20 @@ anet_cleanup();
   `anet_hpack_*`, `anet_inflate_*`, `anet_sse_*`, `anet_url_*`, `anet_h2_*`.
 - Server: `anet_server_new` with a handler, `anet_server_run` (or `_spawn` on a thread),
   `anet_server_respond` / `_start` + `_write` + `_end` / `_sse` / `_file` / `_ws_accept`.
+- Many sockets in one thread: `anet_loop_new(&l, 0)`, then `anet_loop_attach` takes a socket over
+  (`anet_tcp_listen`, `anet_tcp_open`, `anet_udp_open`, `anet_ipc_*`) and gives a handle. `anet_loop_accept`,
+  `_connect`, `_read`, `_write`, `_recvfrom`, `_sendto` start an operation whose callback comes exactly
+  once, out of `anet_loop_run`; its buffer must stay until then. `anet_timer_add` / `_cancel`,
+  `anet_loop_cancel`, `anet_loop_close` (operations in flight are called back with `ANET_CLOSED`).
+  `while (anet_loop_run(l, 1000) != ANET_CLOSED)` runs until `anet_loop_stop`; only it and
+  `anet_loop_wake` may be called from other threads. An accept or a read is one shot: start the next
+  one in the callback.
 - `anet_set_allocator` before `anet_init` routes every allocation (acuens/tls's too).
 
 ## Limits worth knowing
 
 Header block 64 KiB and 128 fields, body 256 MiB, decompressed output the same, HPACK table 4096
 bytes (peers may ask less), CONTINUATION frames 32 per block, RST_STREAM 200 per 10 s window, DNS 32
-compression jumps and 64 records, WebSocket messages 16 MiB, redirects 20. Timeouts are deadlines for
+compression jumps and 64 records, WebSocket messages 16 MiB, redirects 20; an event loop 131,072 handles,
+262,144 operations and 131,072 timers (`anet_loop_opts`). `test/invariants.json` lists them all. Timeouts are deadlines for
 the whole operation; nothing waits forever.

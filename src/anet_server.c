@@ -1,10 +1,11 @@
 /*
- * anet_server.c - an event-driven server on anet_poll: TCP or local IPC, plain or TLS 1.3, HTTP/1.1
+ * anet_server.c - an event-driven server on anet_loop: TCP or local IPC, plain or TLS 1.3, HTTP/1.1
  * (pipelined requests, chunked bodies, Expect: 100-continue) and HTTP/2 (by ALPN, or h2c with prior
  * knowledge), handlers that answer whole, stream (chunked or DATA frames), push SSE events, serve
  * files under a root (no "..", no encoded separator, no link out of the root; one Range) or switch to
- * a WebSocket. Nothing blocks: every socket is written as far as it takes, files are read as the
- * output drains. Malformed or smuggling-shaped requests get 400 and the connection closes.
+ * a WebSocket. Nothing blocks: every connection has at most one read and one write in flight, what
+ * is answered meanwhile waits behind the write, files are read as the output drains. Malformed or
+ * smuggling-shaped requests get 400 and the connection closes.
  */
 #include "anet_internal.h"
 
@@ -27,17 +28,31 @@ typedef struct fsrc { /* a file feeding a response */
 
 typedef struct sconn {
     anet_server *srv;
-    anet_sock *s;
+    anet_loop_handle h;
     anet_tls *tls;
-    int hs_done, mode, closing, dead, tls_eof, continued;
+    int hs_done, mode, continued;
+    int held;      /* requests in c->in wait for the answers before them to go out */
+    int eof;       /* the peer sends nothing more: what is there is answered, then it closes */
+    int closing;   /* no more answers: what is pending goes out, then it closes */
+    int fault;     /* closing for what the peer sent: it may be sending still */
+    int bye;       /* TLS: close_notify or an alert was the last record */
+    int leaving;   /* FIN is out: the peer has LAST_MS to read the answer and close */
+    int dead;      /* closed by the next pump() */
+    int gone;      /* anet_loop_close was called: only its callbacks are to come */
+    int reading, writing, stirred;
     anet_buf in, out;
+    anet_buf ct;   /* TLS: records for the peer */
+    anet_buf wb;   /* the write in flight, from woff on: nothing else touches it */
+    size_t woff;
     anet_h2 *h2;
     anet_ws *ws;
     anet_addr peer;
-    uint64_t last;
+    uint64_t last; /* when bytes moved */
+    anet_timer_id timer;
     sreq *reqs;
     fsrc *files;
-    struct sconn *next;
+    struct sconn *next, *prev;
+    uint8_t rb[16384]; /* the read in flight */
 } sconn;
 
 struct anet_server_resp {
@@ -47,18 +62,25 @@ struct anet_server_resp {
     int head, chunked, version, close, ws_ok;
 };
 
+#define ACCEPTS 16        /* in flight at once */
+#define OUT_HIGH 65536    /* output enough: files and further requests wait */
+#define WRITE_MAX 131072  /* one write: its end is how a slow reader shows it is alive */
+#define LAST_MS 1000
+
 struct anet_server {
     anet_server_opts o;
+    anet_loop *loop;
+    anet_loop_handle lh;
     anet_sock *l;
     anet_tls_ctx *tls;
     sconn *conns;
-    size_t nconns;
-    uint64_t served;
-    volatile int stop;
+    size_t nconns, naccepts;
+    anet_loop_op accepts[ACCEPTS];
+    anet_timer_id retry; /* accepting failed: again in a moment */
+    uint64_t served;     /* read by any thread */
+    int over, stirred;
     anet_thread *th;
 };
-
-#define OUT_HIGH 65536
 
 /* ------------------------------------------------------------------ setup */
 
@@ -89,7 +111,17 @@ int anet_server_new(anet_server **out, const anet_server_opts *o) {
             rc = anet_tcp_listen(&s->l, &a, 128);
         }
     }
+    if (!rc) {
+        anet_loop_opts lo;
+        uint32_t n = (uint32_t)ANET_MIN(s->o.max_conns, (size_t)1 << 26);
+        memset(&lo, 0, sizeof lo);
+        lo.max_handles = n + 1, lo.max_ops = 2 * n + ACCEPTS, lo.max_timers = n + 1;
+        rc = anet_loop_new(&s->loop, &lo);
+    }
+    if (!rc) rc = anet_loop_attach(s->loop, s->l, &s->lh);
     if (rc) {
+        anet_loop_free(s->loop);
+        anet_sock_close(s->l);
 #ifndef ANET_NO_TLS
         anet_tls_ctx_free(s->tls);
 #endif
@@ -105,10 +137,14 @@ int anet_server_addr(const anet_server *s, anet_addr *a) {
     return anet_sock_local(s->l, a);
 }
 
-uint64_t anet_server_served(const anet_server *s) { return s ? s->served : 0; }
+uint64_t anet_server_served(const anet_server *s) { return s ? __atomic_load_n(&s->served, __ATOMIC_RELAXED) : 0; }
+const char *anet_server_backend(const anet_server *s) { return anet_loop_backend(s->loop); }
 void anet_server_stop(anet_server *s) {
-    if (s) s->stop = 1;
+    if (s) anet_loop_stop(s->loop);
 }
+
+/* the answers of max_requests were given */
+static int spent(const anet_server *s) { return s->o.max_requests && s->served >= s->o.max_requests; }
 
 static void conn_free(sconn *c) {
     while (c->reqs) {
@@ -126,14 +162,15 @@ static void conn_free(sconn *c) {
 #ifndef ANET_NO_TLS
     anet_tls_free(c->tls);
 #endif
-    anet_sock_close(c->s);
-    anet_buf_free(&c->in), anet_buf_free(&c->out);
+    anet_buf_free(&c->in), anet_buf_free(&c->out), anet_buf_free(&c->ct), anet_buf_free(&c->wb);
     anet_free(c);
 }
 
 static void thread_main(void *p) {
     anet_server *s = (anet_server *)p;
-    while (!s->stop && anet_server_run(s, 50) != ANET_CLOSED) {}
+    int rc;
+    while ((rc = anet_server_run(s, 1000)) != ANET_CLOSED)
+        if (rc < 0) anet_sleep_ms(10);
 }
 
 int anet_server_spawn(anet_server *s) {
@@ -141,16 +178,15 @@ int anet_server_spawn(anet_server *s) {
     return anet_thread_start(&s->th, thread_main, s);
 }
 
+static void drop(sconn *c);
+
 void anet_server_free(anet_server *s) {
+    sconn *c;
     if (!s) return;
-    s->stop = 1;
+    anet_server_stop(s);
     anet_thread_join(s->th);
-    while (s->conns) {
-        sconn *c = s->conns;
-        s->conns = c->next;
-        conn_free(c);
-    }
-    anet_sock_close(s->l);
+    for (c = s->conns; c; c = c->next) drop(c);
+    anet_loop_free(s->loop); /* the listener, too */
 #ifndef ANET_NO_TLS
     anet_tls_ctx_free(s->tls);
 #endif
@@ -162,100 +198,96 @@ void anet_server_free(anet_server *s) {
 static int out_put(sconn *c, const void *d, size_t n) { return anet_buf_put(&c->out, d, n); }
 static int out_str(sconn *c, const char *s) { return anet_buf_str(&c->out, s); }
 
-static int ws_sink(void *ctx, const void *d, size_t n) { return out_put((sconn *)ctx, d, n); }
+/* anet_ws_send, from on_ws or from anywhere else in the thread of the loop: anet_server_run sends it */
+static int ws_sink(void *ctx, const void *d, size_t n) {
+    sconn *c = (sconn *)ctx;
+    c->stirred = c->srv->stirred = 1;
+    return out_put(c, d, n);
+}
 
 static void h1_process(sconn *c);
 
 static void top_up(sconn *c) { /* file data as the output drains */
     fsrc *f, **pp;
-    int ended = 0;
     for (pp = &c->files; (f = *pp) != 0;) {
-        int done = 0;
-        if (c->mode == M_H2 ? anet_h2_queued(c->h2, f->id) < OUT_HIGH : c->out.n < OUT_HIGH) {
+        while (f->left && !c->dead && (c->mode == M_H2 ? anet_h2_queued(c->h2, f->id) : c->out.n) < OUT_HIGH) {
             uint8_t b[16384];
             size_t got = 0;
-            if (anet_file_read(f->f, f->off, b, ANET_MIN(sizeof b, (size_t)ANET_MIN(f->left, (uint64_t)sizeof b)), &got) != ANET_OK || !got) {
+            if (anet_file_read(f->f, f->off, b, (size_t)ANET_MIN(f->left, (uint64_t)sizeof b), &got) != ANET_OK || !got) {
                 c->dead = 1; /* the file changed under us: the response cannot be completed */
-                done = 1;
-            } else {
-                f->off += got, f->left -= got;
-                done = !f->left;
-                if (c->mode == M_H2 ? anet_h2_data(c->h2, f->id, b, got, done) : out_put(c, b, got)) c->dead = done = 1; /* never a body with a hole */
+                break;
             }
+            f->off += got, f->left -= got;
+            if (c->mode == M_H2 ? anet_h2_data(c->h2, f->id, b, got, !f->left) : out_put(c, b, got)) c->dead = 1; /* never a body with a hole */
         }
-        if (done) {
-            *pp = f->next, ended = 1;
-            anet_file_close(f->f), anet_free(f);
-        } else {
+        if (c->dead) return;
+        if (f->left) {
             pp = &f->next;
-        }
-    }
-    if (ended && !c->files && c->mode == M_H1) h1_process(c); /* the file body is whole: now the pipelined requests behind it */
-}
-
-static int pending(sconn *c) {
-    const uint8_t *p;
-    size_t n = 0;
-    if (c->out.n || c->files) return 1;
-#ifndef ANET_NO_TLS
-    if (c->tls && anet_tls_pending(c->tls)) return 1;
-#endif
-    if (c->h2 && anet_h2_out(c->h2, &p, &n) == ANET_OK && n) return 1;
-    return 0;
-}
-
-/* everything the socket takes now */
-static void flush(sconn *c) {
-    for (;;) {
-        const uint8_t *p;
-        size_t n = 0, done = 0;
-        int rc, moved = 0;
-        top_up(c);
-        if (c->mode == M_H2 && c->h2) {
-            if (anet_h2_out(c->h2, &p, &n) != ANET_OK) n = 0;
         } else {
-            p = c->out.p, n = c->out.n;
+            *pp = f->next;
+            anet_file_close(f->f), anet_free(f);
         }
-#ifndef ANET_NO_TLS
-        if (c->tls) {
-            if (n) {
-                size_t taken = 0;
-                if (anet_tls_write(c->tls, p, n, &taken) < 0) {
-                    c->dead = 1;
-                    return;
-                }
-                if (taken) moved = 1;
-                if (c->mode == M_H2 && c->h2) anet_h2_out_commit(c->h2, taken);
-                else anet_buf_drop(&c->out, taken);
-            }
-            if (anet_tls_out_buf(c->tls, &p, &n) < 0) {
-                c->dead = 1;
-                return;
-            }
-            if (!n) {
-                if (moved) continue;
-                return;
-            }
-            rc = anet_sock_write(c->s, p, n, &done, 0);
-            if (done) anet_tls_out_commit(c->tls, done);
-            if (rc < 0) {
-                c->dead = 1;
-                return;
-            }
-            if (!done && !moved) return;
-            continue;
-        }
-#endif
-        if (!n) return;
-        rc = anet_sock_write(c->s, p, n, &done, 0);
-        if (c->mode == M_H2 && c->h2) anet_h2_out_commit(c->h2, done);
-        else anet_buf_drop(&c->out, done);
-        if (rc < 0) {
-            c->dead = 1;
-            return;
-        }
-        if (!done || moved) return;
     }
+}
+
+#ifndef ANET_NO_TLS
+/* the records made up to now, out of the TLS connection */
+static void drain(sconn *c) {
+    const uint8_t *p;
+    size_t n;
+    if (anet_tls_out_buf(c->tls, &p, &n) < 0 || (n && anet_buf_put(&c->ct, p, n))) c->dead = 1;
+    else if (n) anet_tls_out_commit(c->tls, n);
+}
+
+/* the TLS connection is broken: its alert goes out, and nothing else */
+static void tls_fail(sconn *c) {
+    drain(c);
+    c->out.n = c->in.n = 0;
+    c->closing = c->fault = c->bye = 1;
+}
+#endif
+
+/* the frames that may go out now. No memory for more of them: what is there goes first, then it is tried
+   again; with nothing there nothing would bring it back here, so the connection ends */
+static size_t frames(sconn *c, const uint8_t **p) {
+    size_t n = 0;
+    if (anet_h2_out(c->h2, p, &n) != ANET_OK && !n) c->dead = 1;
+    return n;
+}
+
+/* the next bytes for the peer into c->wb, which nobody uses now; none are left when it stays empty */
+static void fill(sconn *c) {
+    anet_buf *next = &c->out, t;
+    const uint8_t *p;
+    size_t n;
+    for (;;) { /* files, and the requests that waited for them or for the output to drain */
+        top_up(c);
+        if (c->dead || !c->held || c->files || c->out.n >= OUT_HIGH) break;
+        h1_process(c);
+    }
+#ifndef ANET_NO_TLS
+    if (c->tls) {
+        next = &c->ct;
+        while (!c->dead && !c->bye && c->hs_done && c->ct.n < WRITE_MAX) {
+            size_t taken = 0;
+            if (c->mode == M_H2) n = frames(c, &p);
+            else p = c->out.p, n = c->out.n;
+            if (!n) break;
+            if (anet_tls_write(c->tls, p, n, &taken) < 0 || !taken) c->dead = 1;
+            if (c->mode == M_H2) anet_h2_out_commit(c->h2, taken);
+            else anet_buf_drop(&c->out, taken);
+            drain(c);
+            if (c->mode == M_H2) top_up(c);
+        }
+        drain(c); /* key updates */
+    } else
+#endif
+        if (c->mode == M_H2 && (n = frames(c, &p)) != 0) {
+            n = ANET_MIN(n, WRITE_MAX);
+            if (anet_buf_put(&c->out, p, n)) c->dead = 1;
+            else anet_h2_out_commit(c->h2, n);
+        }
+    t = c->wb, c->wb = *next, *next = t;
 }
 
 /* ------------------------------------------------------------------ the response writer */
@@ -587,7 +619,7 @@ static void dispatch(sconn *c, anet_server_req *rq, uint32_t stream, int version
     }
     if (w.ws_ok) c->mode = M_WS;
     *close = w.close;
-    s->served++;
+    __atomic_fetch_add(&s->served, 1, __ATOMIC_RELAXED);
 }
 
 static void split_target(anet_server_req *rq, char *buf, size_t cap) {
@@ -605,18 +637,19 @@ static void h1_error(sconn *c, int status) {
     memset(&w, 0, sizeof w);
     w.c = c, w.version = 11, w.close = 1;
     status_only(&w, status);
-    c->closing = 1;
+    c->closing = c->fault = 1;
     c->in.n = 0;
 }
 
 static void h1_process(sconn *c) {
     anet_server *s = c->srv;
     anet_header *hs;
+    c->held = 0;
     if (!(hs = (anet_header *)anet_alloc(s->o.max_headers * sizeof *hs))) {
         c->dead = 1;
         return;
     }
-    while (!c->dead && !c->closing && c->mode == M_H1 && c->in.n && !c->files) { /* a file still going out: the next request waits */
+    while (!c->dead && !c->closing && c->mode == M_H1 && c->in.n) {
         anet_h1_head hd;
         size_t hl, body_at, total;
         int r = anet_h1_head_end(c->in.p, c->in.n, &hl), kind, close, rc;
@@ -624,6 +657,10 @@ static void h1_process(sconn *c) {
         anet_buf body;
         anet_server_req rq;
         char path[8192];
+        if (c->files || c->out.n >= OUT_HIGH) { /* a file or much else still going out: the next request waits (fill) */
+            c->held = 1;
+            break;
+        }
         if (r < 0) {
             h1_error(c, 400);
             break;
@@ -724,10 +761,10 @@ static void h1_process(sconn *c) {
             if (close) c->closing = 1;
             if (c->mode == M_WS && c->in.n) { /* frames right behind the upgrade */
                 size_t used = 0;
-                if (anet_ws_server_input(c->ws, c->in.p, c->in.n, &used, s->o.on_ws, s->o.ctx) == ANET_CLOSED) c->closing = 1;
+                if (anet_ws_server_input(c->ws, c->in.p, c->in.n, &used, s->o.on_ws, s->o.ctx) == ANET_CLOSED) c->closing = c->fault = 1;
                 anet_buf_drop(&c->in, used);
             }
-            if (s->o.max_requests && s->served >= s->o.max_requests && c->mode == M_H1) c->closing = 1;
+            if (spent(s) && c->mode == M_H1) c->closing = 1;
         }
     }
     anet_free(hs);
@@ -818,7 +855,7 @@ static int h2_event(void *ctx, const anet_h2_event *ev) {
     if (ev->end_stream && (r = sreq_find(c, ev->stream, 1)) != 0) {
         h2_dispatch(c, r);
         sreq_free(r);
-        if (c->srv->o.max_requests && c->srv->served >= c->srv->o.max_requests) anet_h2_goaway(c->h2, 0);
+        if (spent(c->srv)) anet_h2_goaway(c->h2, 0);
     }
     return 0;
 }
@@ -847,177 +884,257 @@ static void process(sconn *c) {
     if (c->mode == M_H1) {
         h1_process(c);
     } else if (c->mode == M_H2) {
-        if (c->in.n && anet_h2_recv(c->h2, c->in.p, c->in.n) != ANET_OK) c->closing = 1; /* GOAWAY is queued: flush, then close */
+        if (c->in.n && anet_h2_recv(c->h2, c->in.p, c->in.n) != ANET_OK) c->closing = c->fault = 1; /* GOAWAY is queued, it goes out first */
         c->in.n = 0;
     } else if (c->mode == M_WS && c->in.n) {
         size_t used = 0;
-        if (anet_ws_server_input(c->ws, c->in.p, c->in.n, &used, s->o.on_ws, s->o.ctx) == ANET_CLOSED) c->closing = 1;
+        if (anet_ws_server_input(c->ws, c->in.p, c->in.n, &used, s->o.on_ws, s->o.ctx) == ANET_CLOSED) c->closing = c->fault = 1;
         anet_buf_drop(&c->in, used);
     }
 }
 
-/* everything the socket has now */
-static void conn_read(sconn *c) {
-    size_t cap_in = c->srv->o.max_header_bytes + c->srv->o.max_body + 65536;
-    for (;;) {
-        size_t n = 0;
-        int rc;
+/* ------------------------------------------------------------------ connections in the loop */
+
+static void pump(sconn *c);
+static void accept_more(anet_server *s);
+
+static void conn_gone(anet_loop *l, anet_loop_handle h, void *u) { /* nothing of it is in flight any more */
+    sconn *c = (sconn *)u;
+    anet_server *s = c->srv;
+    (void)l, (void)h;
+    if (c->prev) c->prev->next = c->next;
+    else s->conns = c->next;
+    if (c->next) c->next->prev = c->prev;
+    s->nconns--;
+    conn_free(c);
+    accept_more(s);
+}
+
+static void drop(sconn *c) {
+    if (c->gone) return;
+    c->gone = 1;
+    anet_timer_cancel(c->srv->loop, c->timer);
+    anet_loop_close(c->srv->loop, c->h, conn_gone, c);
+}
+
+static void on_time(anet_loop *l, anet_timer_id id, void *u);
+
+static void arm(sconn *c, uint64_t ms) {
+    anet_timer_cancel(c->srv->loop, c->timer);
+    if (anet_timer_add(c->srv->loop, &c->timer, ms, 0, on_time, c)) c->dead = 1;
+}
+
+static void on_time(anet_loop *l, anet_timer_id id, void *u) {
+    sconn *c = (sconn *)u;
+    uint64_t quiet = anet_now_ms() - c->last, most = (uint64_t)c->srv->o.idle_timeout_ms;
+    (void)l, (void)id;
+    if (c->closing && c->bye) {
+        c->dead = 1; /* its last second is over */
+    } else if (quiet < most) {
+        arm(c, most - quiet);
+    } else { /* idle: a graceful close where the output can take it */
+        if (!c->tls || !c->hs_done || c->writing) c->dead = 1;
+        c->closing = 1;
+        arm(c, LAST_MS);
+    }
+    pump(c);
+}
+
 #ifndef ANET_NO_TLS
-        if (c->tls) {
-            uint8_t *p;
-            size_t cap;
-            if (anet_tls_in_buf(c->tls, &p, &cap) < 0) {
+static void tls_input(sconn *c, const uint8_t *d, size_t n) {
+    while (!c->dead && !c->closing) {
+        uint8_t *p;
+        size_t k;
+        int r = ANET_OK;
+        if (n) {
+            if (anet_tls_in_buf(c->tls, &p, &k) < 0 || !k) {
                 c->dead = 1;
                 return;
             }
-            rc = cap ? anet_sock_read(c->s, p, cap, &n, 0) : ANET_WANT_READ;
-            if (rc == ANET_OK) anet_tls_in_commit(c->tls, n);
-            else if (rc == ANET_CLOSED) c->tls_eof = 1;
-            else if (rc < 0) {
+            k = ANET_MIN(k, n);
+            memcpy(p, d, k), d += k, n -= k;
+            anet_tls_in_commit(c->tls, k);
+        }
+        if (!c->hs_done) {
+            char alpn[16] = "";
+            do r = anet_tls_step(c->tls), drain(c);
+            while (r == ANET_WANT_WRITE && !c->dead);
+            if (r == ANET_OK) {
+                c->hs_done = 1;
+                anet_tls_info(c->tls, alpn, sizeof alpn, 0, 0);
+                if (!strcmp(alpn, "h2") && start_h2(c)) c->dead = 1;
+            }
+        }
+        while (r == ANET_OK && !c->dead) { /* the plaintext out of the records */
+            size_t got = 0;
+            if (anet_buf_room(&c->in, 16384)) {
                 c->dead = 1;
                 return;
             }
-            if (!c->hs_done) {
-                int st = anet_tls_step(c->tls);
-                if (st == ANET_OK) {
-                    char alpn[16] = "";
-                    c->hs_done = 1;
-                    anet_tls_info(c->tls, alpn, sizeof alpn, 0, 0);
-                    if (!strcmp(alpn, "h2") && start_h2(c)) {
-                        c->dead = 1;
-                        return;
-                    }
-                } else if (st < 0) {
-                    flush(c); /* the alert */
-                    c->dead = 1;
-                    return;
-                }
-                flush(c);
-                if (!c->hs_done) {
-                    if (c->tls_eof) c->dead = 1;
-                    if (rc != ANET_OK) return;
-                    continue;
-                }
-            }
-            for (;;) { /* the plaintext out of the records */
-                size_t got = 0;
-                int r;
-                if (anet_buf_room(&c->in, 16384)) {
-                    c->dead = 1;
-                    return;
-                }
-                r = anet_tls_read(c->tls, c->in.p + c->in.n, c->in.cap - c->in.n - 1, &got);
-                if (r == ANET_OK && got) {
-                    c->in.n += got;
-                    if (c->in.n > cap_in) break;
-                    continue;
-                }
-                if (r == ANET_OK) continue;
-                if (r == ANET_CLOSED) c->tls_eof = 1, c->closing = 1;
-                else if (r < 0) c->dead = 1;
-                break;
-            }
-            if (c->dead) return;
-            if (rc != ANET_OK || c->in.n > cap_in) break;
+            r = anet_tls_read(c->tls, c->in.p + c->in.n, c->in.cap - c->in.n - 1, &got);
+            c->in.n += got;
+        }
+        if (r == ANET_CLOSED) c->eof = 1;
+        else if (r < 0) tls_fail(c);
+        if (!n) return;
+    }
+}
+#endif
+
+static void got(anet_loop *l, anet_loop_op op, int status, size_t n, void *u) {
+    sconn *c = (sconn *)u;
+    (void)l, (void)op;
+    c->reading = 0;
+    if (c->gone) return;
+    if (status == ANET_OK) {
+        c->last = anet_now_ms();
+        if (!c->leaving) { /* else nobody wants it any more */
+#ifndef ANET_NO_TLS
+            if (c->tls) tls_input(c, c->rb, n);
+            else
+#endif
+                if (anet_buf_put(&c->in, c->rb, n)) c->dead = 1;
+            if (!c->dead && !c->closing && !c->held && c->in.n) process(c);
+        }
+    } else {
+        c->eof = 1;
+        if (status != ANET_CLOSED || c->leaving || (c->tls && !c->hs_done)) c->dead = 1;
+    }
+    pump(c);
+}
+
+static void wrote(anet_loop *l, anet_loop_op op, int status, size_t n, void *u) {
+    sconn *c = (sconn *)u;
+    (void)l, (void)op;
+    c->writing = 0;
+    if (c->gone) return;
+    if (status) c->dead = 1;
+    c->last = anet_now_ms();
+    if ((c->woff += n) >= c->wb.n) {
+        c->woff = c->wb.n = 0;
+        if (c->wb.cap > 4 * OUT_HIGH) anet_buf_free(&c->wb); /* one large answer is no reason to keep it */
+    }
+    pump(c);
+}
+
+/* a peer that sends and never reads: its answers may take this much memory, then its requests wait */
+static int backlog(sconn *c) {
+    const uint8_t *p;
+    size_t n = c->out.n;
+    if (c->writing && c->mode == M_H2) n = frames(c, &p);
+    return c->writing && n > c->srv->o.max_body + OUT_HIGH;
+}
+
+/* on with a connection, whatever happened to it: the next write, the end, the next read */
+static void pump(sconn *c) {
+    anet_server *s = c->srv;
+    anet_loop *l = s->loop;
+    while (!c->gone && !c->dead && !c->writing) {
+        if (!c->wb.n) fill(c);
+        if (c->dead) break;
+        if (c->wb.n) {
+            if (anet_loop_write(l, c->h, c->wb.p + c->woff, ANET_MIN(c->wb.n - c->woff, WRITE_MAX), 0, wrote, c)) c->dead = 1;
+            else c->writing = 1;
+            break;
+        }
+        /* everything is out */
+        if (c->eof || (c->mode == M_H2 && spent(s) && !anet_h2_active(c->h2))) c->closing = 1; /* the last request was answered: GOAWAY went out */
+        if (!c->closing || c->leaving) break;
+#ifndef ANET_NO_TLS
+        if (c->tls && c->hs_done && !c->bye) { /* a graceful close: close_notify once */
+            c->bye = 1;
+            if (anet_tls_close(c->tls) != ANET_OK) c->dead = 1;
+            arm(c, LAST_MS);
             continue;
         }
 #endif
-        if (anet_buf_room(&c->in, 16384)) {
+        /* closed with bytes of the peer unread, a socket is reset, and the answer may be lost with it */
+        if (!c->fault || c->eof || anet_tcp_shutdown(anet_loop_sock(l, c->h)) != ANET_OK) {
             c->dead = 1;
-            return;
-        }
-        rc = anet_sock_read(c->s, c->in.p + c->in.n, c->in.cap - c->in.n - 1, &n, 0);
-        if (rc == ANET_OK) {
-            c->in.n += n;
-            if (c->in.n > cap_in) break;
-            continue;
-        }
-        if (rc == ANET_CLOSED) {
-            c->closing = 1;
-            if (!c->in.n && !pending(c)) c->dead = 1;
-        } else if (rc < 0) {
-            c->dead = 1;
+        } else {
+            c->leaving = c->bye = 1;
+            arm(c, LAST_MS);
         }
         break;
     }
-    c->last = anet_now_ms();
-    if (c->in.n) process(c);
+    if (!c->gone && !c->dead && !c->reading && !c->eof && !c->held && (c->leaving || !c->closing) && !backlog(c)) {
+        if (anet_loop_read(l, c->h, c->rb, sizeof c->rb, 0, got, c)) c->dead = 1;
+        else c->reading = 1;
+    }
+    if (c->dead) drop(c);
+}
+
+static void accept_again(anet_loop *l, anet_timer_id id, void *u) {
+    anet_server *s = (anet_server *)u;
+    (void)l, (void)id;
+    s->retry = 0;
+    accept_more(s);
+}
+
+static void accepted(anet_loop *l, anet_loop_op op, int status, anet_sock *k, const anet_addr *peer, void *u) {
+    anet_server *s = (anet_server *)u;
+    sconn *c = 0;
+    size_t i = 0;
+    while (i + 1 < s->naccepts && s->accepts[i] != op) i++;
+    s->accepts[i] = s->accepts[--s->naccepts];
+    if (status == ANET_OK && !spent(s) && (c = (sconn *)anet_zalloc(sizeof *c)) != 0) {
+        c->srv = s, c->peer = *peer, c->last = anet_now_ms();
+#ifndef ANET_NO_TLS
+        if (s->tls && anet_tls_new(&c->tls, s->tls, 0, 0) != ANET_OK) status = ANET_ERR_NOMEM;
+#endif
+        if (status || (status = anet_loop_attach(l, k, &c->h)) != 0) conn_free(c), c = 0;
+    }
+    if (c) {
+        if ((c->next = s->conns) != 0) c->next->prev = c;
+        s->conns = c, s->nconns++;
+        arm(c, (uint64_t)s->o.idle_timeout_ms);
+        pump(c);
+    } else {
+        anet_sock_close(k);
+        /* out of descriptors or memory: the others go on, this waits a moment */
+        if (status < 0 && !s->retry) anet_timer_add(l, &s->retry, 50, 0, accept_again, s);
+    }
+    accept_more(s);
+}
+
+/* never more connections than max_conns: the ones that may come count already, the rest wait in the backlog */
+static void accept_more(anet_server *s) {
+    while (!s->retry && !spent(s) && s->naccepts < ACCEPTS && s->nconns + s->naccepts < s->o.max_conns) {
+        if (anet_loop_accept(s->loop, s->lh, &s->accepts[s->naccepts], accepted, s)) break; /* anet_server_run tries again */
+        s->naccepts++;
+    }
+}
+
+/* connections somebody else gave output to */
+static void stir(anet_server *s) {
+    sconn *c;
+    if (!s->stirred) return;
+    s->stirred = 0;
+    for (c = s->conns; c; c = c->next)
+        if (c->stirred) c->stirred = 0, pump(c);
 }
 
 int anet_server_run(anet_server *s, int timeout_ms) {
-    anet_pollfd st[65], *fds = st;
-    size_t n = 0, i, cap = s->nconns + 1;
-    sconn *c, **pp;
-    int rc, accepting;
+    int rc;
     if (!s || timeout_ms < 0) return ANET_ERR_ARG;
-    if (s->stop) return ANET_CLOSED;
-    if (cap > 65 && !(fds = (anet_pollfd *)anet_alloc(cap * sizeof *fds))) return ANET_ERR_NOMEM;
-    accepting = s->nconns < s->o.max_conns && !(s->o.max_requests && s->served >= s->o.max_requests);
-    fds[n].sock = accepting ? s->l : 0, fds[n].events = ANET_POLL_IN, n++;
-    for (c = s->conns; c; c = c->next) {
-        fds[n].sock = c->s;
-        fds[n].events = (c->closing ? 0 : ANET_POLL_IN) | (pending(c) ? ANET_POLL_OUT : 0);
-        if (!fds[n].events) fds[n].events = ANET_POLL_IN; /* see the peer go */
-        n++;
-    }
-    rc = anet_poll(fds, n, timeout_ms);
-    if (rc < 0) {
-        if (fds != st) anet_free(fds);
-        return rc;
-    }
-    if (fds[0].revents & ANET_POLL_IN) {
-        int k;
-        for (k = 0; k < 16 && s->nconns < s->o.max_conns; k++) { /* new connections */
-            anet_sock *ns = 0;
-            anet_addr peer;
-            sconn *nc;
-            memset(&peer, 0, sizeof peer);
-            if (anet_sock_kind(s->l) == ANET_SK_IPC_LISTEN) rc = anet_ipc_accept(s->l, &ns, 0);
-            else rc = anet_tcp_accept(s->l, &ns, &peer, 0);
-            if (rc != ANET_OK) break;
-            if (!(nc = (sconn *)anet_zalloc(sizeof *nc))) {
-                anet_sock_close(ns);
-                break;
-            }
-            nc->srv = s, nc->s = ns, nc->peer = peer, nc->last = anet_now_ms();
-#ifndef ANET_NO_TLS
-            if (s->tls && anet_tls_new(&nc->tls, s->tls, 0, 0) != ANET_OK) {
-                conn_free(nc);
-                break;
-            }
-#endif
-            nc->next = s->conns, s->conns = nc;
-            s->nconns++;
+    accept_more(s);
+    stir(s);
+    rc = anet_loop_run(s->loop, timeout_ms);
+    stir(s);
+    if (rc == ANET_CLOSED) return rc;
+    if (spent(s)) {
+        if (!s->over) { /* no new connections; those with HTTP/2 end when their streams have */
+            size_t i;
+            sconn *c;
+            s->over = 1;
+            for (i = 0; i < s->naccepts; i++) anet_loop_cancel(s->loop, s->accepts[i]);
+            for (c = s->conns; c; c = c->next)
+                if (c->mode == M_H2) pump(c);
+        }
+        if (!s->conns) {
+            anet_server_stop(s);
+            return ANET_CLOSED;
         }
     }
-    for (i = 1, c = s->conns; c && i < n; c = c->next) { /* the connections polled (new ones come first and were not) */
-        if (fds[i].sock != c->s) continue;
-        if (fds[i].revents & (ANET_POLL_IN | ANET_POLL_HUP | ANET_POLL_ERR)) conn_read(c);
-        i++;
-    }
-    for (pp = &s->conns; (c = *pp) != 0;) {
-        if (!c->dead) flush(c);
-        if (!c->dead && c->mode == M_H2 && s->o.max_requests && s->served >= s->o.max_requests && !anet_h2_active(c->h2) && !pending(c))
-            c->closing = 1; /* the last request was answered: GOAWAY went out */
-        if (!c->dead && ((c->closing && !pending(c)) || anet_now_ms() - c->last > (uint64_t)s->o.idle_timeout_ms)) {
-#ifndef ANET_NO_TLS
-            /* a graceful close: close_notify once, as far as the socket takes it now (dead follows: never again, no wait) */
-            if (c->tls && c->hs_done && anet_tls_close(c->tls) == ANET_OK) flush(c);
-#endif
-            c->dead = 1;
-        }
-        if (c->dead) {
-            *pp = c->next;
-            s->nconns--;
-            conn_free(c);
-        } else {
-            pp = &c->next;
-        }
-    }
-    if (fds != st) anet_free(fds);
-    if (s->o.max_requests && s->served >= s->o.max_requests && !s->conns) {
-        s->stop = 1;
-        return ANET_CLOSED;
-    }
-    return ANET_OK;
+    return rc < 0 ? rc : ANET_OK;
 }

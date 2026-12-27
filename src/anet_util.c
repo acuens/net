@@ -440,7 +440,7 @@ int anet_addr_parse(anet_addr *a, const char *s, uint16_t default_port) {
         }
     }
     if (a->family == ANET_AF_INET6) {
-        const char *pct = memchr(host, '%', hl);
+        const char *pct = (const char *)memchr(host, '%', hl);
         if (pct) {
             uint64_t z;
             zone = pct + 1;

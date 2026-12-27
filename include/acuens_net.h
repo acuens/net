@@ -1,10 +1,11 @@
 /*
- * acuens_net.h - acuens/net 1.0.1: networking in pure C99 with no third-party code. One static
+ * acuens_net.h - acuens/net 1.1.0: networking in pure C99 with no third-party code. One static
  * library over the operating system's sockets, and acuens/tls for TLS 1.3 (X25519MLKEM768 first):
  *
  *   Layer 0   addresses, non-blocking TCP with deadlines and Happy Eyeballs (RFC 8305), UDP, one
  *             poller for every handle, local IPC (Unix domain sockets, Windows named pipes),
- *             HTTP CONNECT and SOCKS5 tunnels
+ *             an event loop for thousands of them (IOCP, io_uring, epoll, kqueue), HTTP CONNECT
+ *             and SOCKS5 tunnels
  *   Layer 1   DNS: a Sans-I/O RFC 1035 codec and a resolver (hosts file, UDP, TCP on truncation)
  *   Layer 2   RFC 3986 URLs; streaming inflate (raw deflate, zlib, gzip) with an output limit
  *   Layer 3   TLS 1.3 through acuens/tls (absent when built with -DANET_NO_TLS)
@@ -24,7 +25,7 @@
 extern "C" {
 #endif
 
-#define ANET_VERSION "1.0.1"
+#define ANET_VERSION "1.1.0"
 #define ANET_SCHEMA "acuens-net/1"
 
 /* ------------------------------------------------------------------ status */
@@ -98,6 +99,8 @@ int anet_tcp_connect(anet_sock **out, const anet_addr *to, int timeout_ms);
 /* RFC 8305: one attempt every 250 ms down the list (IPv6 and IPv4 interleaved, see
    anet_addr_sort), the first to connect wins, the others are closed; winner: its index */
 int anet_tcp_connect_happy(anet_sock **out, const anet_addr *to, size_t n, int timeout_ms, size_t *winner);
+/* a TCP socket that is not connected yet, for anet_loop_attach and then anet_loop_connect */
+int anet_tcp_open(anet_sock **out, int family); /* ANET_AF_INET or ANET_AF_INET6 */
 int anet_tcp_listen(anet_sock **out, const anet_addr *bind, int backlog); /* port 0: any free port */
 int anet_tcp_accept(anet_sock *listener, anet_sock **out, anet_addr *peer, int timeout_ms);
 /* ANET_OK with *n > 0, ANET_CLOSED at the end of the stream, ANET_WANT_READ, or an error */
@@ -140,6 +143,104 @@ int anet_ipc_connect(anet_sock **out, const char *name, int timeout_ms);
 int anet_ipc_read(anet_sock *s, void *buf, size_t cap, size_t *n, int timeout_ms);
 int anet_ipc_write(anet_sock *s, const void *data, size_t n, size_t *done, int timeout_ms);
 void anet_ipc_close(anet_sock *s);
+
+/* ------------------------------------------------------------------ Layer 0: the event loop */
+
+/* Operations are started and called back when they are done, the same way on every system: I/O
+   completion ports on Windows; io_uring on Linux (5.11 or later), else epoll; kqueue on macOS. The cost
+   of a turn grows with what happened in it, not with the number of handles.
+   One thread runs a loop and makes every call on it, but for anet_loop_wake and anet_loop_stop,
+   which any thread (and a signal handler) may call. Callbacks run in anet_loop_run and
+   anet_loop_free only, never inside of another call, and may call everything here, on their own handle too. */
+typedef struct anet_loop anet_loop;
+typedef uint64_t anet_loop_handle; /* a handle, an operation, a timer: its generation above, its slot below; */
+typedef uint64_t anet_loop_op;     /* 0 is none. An old one never means what uses the slot after it. */
+typedef uint64_t anet_timer_id;
+
+#define ANET_LOOP_AUTO 0     /* Windows: IOCP; Linux: io_uring, epoll where it is missing; macOS: kqueue */
+#define ANET_LOOP_EPOLL 1    /* these exactly, else ANET_ERR_UNSUPPORTED */
+#define ANET_LOOP_IO_URING 2
+#define ANET_LOOP_IOCP 3
+#define ANET_LOOP_KQUEUE 4
+
+#define ANET_LOOP_DEF_MAX_HANDLES 131072u
+#define ANET_LOOP_DEF_MAX_OPS 262144u
+#define ANET_LOOP_DEF_MAX_TIMERS 131072u
+
+typedef struct anet_loop_opts { /* all zero: the defaults */
+    int backend;           /* ANET_LOOP_* */
+    uint32_t max_handles;  /* at once; one more is ANET_ERR_LIMIT (0: ANET_LOOP_DEF_MAX_HANDLES) */
+    uint32_t max_ops;      /* (0: ANET_LOOP_DEF_MAX_OPS) */
+    uint32_t max_timers;   /* (0: ANET_LOOP_DEF_MAX_TIMERS) */
+    uint32_t ring_entries; /* io_uring's submission queue (0: 256), up to a power of 2, 4096 at most */
+} anet_loop_opts;
+
+int anet_loop_new(anet_loop **out, const anet_loop_opts *o); /* o NULL: the defaults */
+/* Closes every handle, waits until the system has given back every operation, calls back what was in
+   flight (ANET_CLOSED) and the on_close callbacks due, then frees the loop; timers go silently. Nothing can be
+   started from these callbacks (ANET_ERR_STATE). From a callback: the loop stops and goes when that turn ends. */
+void anet_loop_free(anet_loop *l);
+const char *anet_loop_backend(const anet_loop *l); /* "iocp", "io_uring", "epoll" or "kqueue" */
+
+/* One turn: waits up to timeout_ms (0: not at all) for something to do, then calls back the timers due
+   and the operations and closes that are done. Returns the number of callbacks (0: none in time, or
+   woken); ANET_CLOSED once the loop is stopped, now and from then on; or an error (ANET_ERR_STATE inside a
+   callback). ANET_CLOSED is 3: a turn of exactly three callbacks says 4, anet_loop_stats has the
+   exact counts. So "while (anet_loop_run(l, 1000) >= 0)" needs a look at ANET_CLOSED too. */
+int anet_loop_run(anet_loop *l, int timeout_ms);
+int anet_loop_wake(anet_loop *l);  /* a waiting (or else the next) anet_loop_run returns */
+void anet_loop_stop(anet_loop *l); /* for good, and wakes */
+
+typedef struct anet_loop_stats {
+    uint32_t handles, in_flight_ops, timers;    /* now; an operation until it is called back */
+    uint64_t ticks, completions, timer_fires;   /* ever: turns, operations called back, timers fired */
+} anet_loop_stats;
+void anet_loop_stats_get(const anet_loop *l, anet_loop_stats *st);
+
+typedef void (*anet_timer_cb)(anet_loop *l, anet_timer_id id, void *user);
+/* Fires after delay_ms, never early (0: in the next turn), then every repeat_ms (0: once). Timers due at
+   the same time fire in the order they were added; a repeating one at most once a turn, and beats it missed are
+   skipped, not made up for. out may be NULL. */
+int anet_timer_add(anet_loop *l, anet_timer_id *out, uint64_t delay_ms, uint64_t repeat_ms, anet_timer_cb cb, void *user);
+int anet_timer_cancel(anet_loop *l, anet_timer_id id); /* ANET_OK, or ANET_CLOSED when it is gone already */
+
+/* status: ANET_OK, ANET_CLOSED (cancelled, its handle closed, or the end of the stream) or an error; n: the bytes
+   moved, also by an operation that then failed or was cancelled */
+typedef void (*anet_io_cb)(anet_loop *l, anet_loop_op op, int status, size_t n, void *user);
+/* client belongs to the callback: attach it (Windows: a pipe only to this loop) or close it; NULL unless ANET_OK */
+typedef void (*anet_accept_cb)(anet_loop *l, anet_loop_op op, int status, anet_sock *client, const anet_addr *peer, void *user);
+typedef void (*anet_connect_cb)(anet_loop *l, anet_loop_op op, int status, void *user);
+/* ANET_ERR_LIMIT: the datagram was longer than the buffer; its first n bytes are there, the rest is lost */
+typedef void (*anet_dgram_cb)(anet_loop *l, anet_loop_op op, int status, size_t n, const anet_addr *from, void *user);
+typedef void (*anet_close_cb)(anet_loop *l, anet_loop_handle h, void *user);
+
+/* A TCP stream or listener, a UDP socket, an IPC stream or listener joins the loop, which owns it from then
+   on: the direct calls on it (read, write, accept, send, receive) answer ANET_ERR_STATE and
+   anet_sock_close does nothing. ANET_ERR_STATE when it is in a loop already (a socket or a pipe joins one
+   completion port in its life). On an error it stays the caller's. */
+int anet_loop_attach(anet_loop *l, anet_sock *s, anet_loop_handle *out);
+/* for anet_sock_local, anet_sock_peer and anet_tcp_shutdown; NULL when h is closed */
+anet_sock *anet_loop_sock(const anet_loop *l, anet_loop_handle h);
+
+/* Start an operation. ANET_OK: it will be called back exactly once, and buf or data must stay as they are until
+   then (to is copied). An error: nothing was started: ANET_ERR_STATE for a handle that is closed, of
+   another kind or not connected, ANET_ERR_LIMIT past max_ops, ANET_ERR_NOMEM. out may be NULL.
+   Any number may be in flight. On a stream reads go one after another in order, and so do writes; reads
+   and writes go at once. A read is done with its first bytes, a write when all n are taken. */
+int anet_loop_accept(anet_loop *l, anet_loop_handle listener, anet_loop_op *out, anet_accept_cb cb, void *user);
+/* once per socket, from anet_tcp_open; reading and writing start after its callback */
+int anet_loop_connect(anet_loop *l, anet_loop_handle sock, const anet_addr *to, anet_loop_op *out, anet_connect_cb cb, void *user);
+int anet_loop_read(anet_loop *l, anet_loop_handle h, void *buf, size_t cap, anet_loop_op *out, anet_io_cb cb, void *user);
+int anet_loop_write(anet_loop *l, anet_loop_handle h, const void *data, size_t n, anet_loop_op *out, anet_io_cb cb, void *user);
+int anet_loop_recvfrom(anet_loop *l, anet_loop_handle udp, void *buf, size_t cap, anet_loop_op *out, anet_dgram_cb cb, void *user);
+int anet_loop_sendto(anet_loop *l, anet_loop_handle udp, const void *data, size_t n, const anet_addr *to, anet_loop_op *out, anet_io_cb cb, void *user);
+
+/* ANET_OK: it is called back with ANET_CLOSED (still once, still with its n); ANET_CLOSED: it was already */
+int anet_loop_cancel(anet_loop *l, anet_loop_op op);
+/* Takes no new operations, cancels those in flight and, when the last is called back, closes the socket
+   and calls on_close (may be NULL): from there on nothing refers to the handle, what belongs to it can be
+   freed. ANET_CLOSED when h is closed or closing already (on_close is not called then). */
+int anet_loop_close(anet_loop *l, anet_loop_handle h, anet_close_cb on_close, void *user);
 
 /* ------------------------------------------------------------------ Layer 0: proxies */
 
@@ -440,7 +541,7 @@ typedef struct anet_client_opts { /* all zero: the defaults */
     size_t max_header_bytes;  /* the head of a response (0: 65536) */
     size_t max_headers;       /* (0: 128) */
     uint64_t max_body;        /* decoded bytes (0: 256 MiB) */
-    const char *user_agent;   /* (NULL: "acuens-net/1.0.1") */
+    const char *user_agent;   /* (NULL: "acuens-net/1.1.0") */
 } anet_client_opts;
 
 typedef struct anet_client anet_client;

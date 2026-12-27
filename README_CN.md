@@ -1,16 +1,18 @@
 # acuens/net
 
-纯 C99、零第三方代码的网络底座：DNS、HTTP/1.1 与 HTTP/2（HPACK）、SSE、WebSocket、服务端、代理与
-本地 IPC，直接建立在操作系统 Socket 之上；TLS 1.3 来自 [acuens/tls](https://github.com/acuens/tls)
-（默认后量子 X25519MLKEM768）。一个静态库、一个头文件、一个命令行程序（含 TLS 约 250 KB，不含约 150 KB）。
+纯 C99、零第三方代码的网络底座：事件循环（IOCP、io_uring、epoll、kqueue）、DNS、HTTP/1.1 与 HTTP/2
+（HPACK）、SSE、WebSocket、服务端、代理与本地 IPC，直接建立在操作系统 Socket 之上；TLS 1.3 来自
+[acuens/tls](https://github.com/acuens/tls)（默认后量子 X25519MLKEM768）。一个静态库、一个头文件、一个
+命令行程序（含 TLS 约 265 KB，不含约 170 KB）。
 
-它在 Acuens 工具链中替代 libcurl、WinHTTP、WinINet、nghttp2、zlib 与 c-ares：HTTPS + HTTP/2 + SSE 的
+它在 Acuens 工具链中替代 libcurl、WinHTTP、WinINet、nghttp2、zlib、c-ares 与 libuv：HTTPS + HTTP/2 + SSE 的
 流式大模型 API、代码托管与镜像仓库 API、WebSocket 控制台、经 Unix 域套接字与命名管道访问的 Docker 风格
 API，以及用户态 NAT 所需的 DNS 编解码器与非阻塞 Socket。
 
 | 层 | 内容 | 位置 |
 |---|---|---|
 | 0 | 地址（RFC 5952）、带截止时间的非阻塞 TCP、Happy Eyeballs（RFC 8305）、UDP、统一轮询（WSAPoll / poll，Socket 与 IPC 句柄同时监控）、Unix 域套接字与 Windows 命名管道、HTTP CONNECT 与 SOCKS5（RFC 1928 / 1929） | `src/anet_os.c`、`src/anet_proxy.c` |
+| 0 | 事件循环：定时器，以及“发起后完成即回调”的 TCP、UDP、IPC 操作；Windows 用 I/O 完成端口，Linux 用 io_uring（缺失时自动改用 epoll），macOS 用 kqueue | `src/anet_loop.c` |
 | 1 | Sans-I/O 的 RFC 1035 编解码（A、AAAA、CNAME、PTR、TXT、SRV）与解析器：IP 字面量、localhost、hosts 文件、系统 DNS 服务器、UDP 并发 A + AAAA、截断时升级 TCP（RFC 7766） | `src/anet_dns.c` |
 | 2 | RFC 3986 URL 与相对引用归并；带输出上限的流式 Inflate（raw、zlib、gzip 多成员） | `src/anet_url.c`、`src/anet_inflate.c` |
 | 3 | 经 acuens/tls 零拷贝 Sans-I/O 缓冲区驱动的 TLS 1.3；SNI、ALPN、系统根证书加自定义 CA | `src/anet_tls.c` |
@@ -81,6 +83,32 @@ anet_client_free(c);
 anet_cleanup();
 ```
 
+单线程管理大量连接，各系统代码完全相同：
+
+```c
+static char buf[4096];
+
+static void on_read(anet_loop *l, anet_loop_op op, int status, size_t n, void *user) {
+    anet_loop_handle h = *(anet_loop_handle *)user;
+    if (status != ANET_OK) anet_loop_close(l, h, 0, 0);          /* 流结束或出错 */
+    else printf("%.*s", (int)n, buf), anet_loop_read(l, h, buf, sizeof buf, 0, on_read, user);
+}
+
+static void on_connect(anet_loop *l, anet_loop_op op, int status, void *user) {
+    anet_loop_handle h = *(anet_loop_handle *)user;
+    if (status == ANET_OK) anet_loop_read(l, h, buf, sizeof buf, 0, on_read, user);
+    else anet_loop_close(l, h, 0, 0);
+}
+
+/* …… */
+anet_loop_new(&l, 0);                                            /* iocp、io_uring、epoll 或 kqueue */
+anet_tcp_open(&s, addr.family);
+anet_loop_attach(l, s, &h);                                      /* 此后 s 归事件循环所有 */
+anet_loop_connect(l, h, &addr, 0, on_connect, &h);
+while (anet_loop_run(l, 1000) != ANET_CLOSED) {}                 /* 直到 anet_loop_stop(l) */
+anet_loop_free(l);
+```
+
 链接 `libacuens_net.a libacuens_tls.a`（Windows 另加 `-lws2_32 -lbcrypt`），或 `libacuens_net_plain.a`
 （Windows 另加 `-lws2_32`）。Linux 无需其它库（glibc 2.34 起 pthread 并入 libc）。
 
@@ -88,9 +116,10 @@ anet_cleanup();
 
 `./build.sh test` 运行 `test/test_net.c`（RFC 向量、负例、127.0.0.1 上的真实 Socket、测试 PKI 下的 TLS、
 逐点注入分配失败、每个解析器 5,000 次变异），分别覆盖含 TLS 与不含 TLS，并在 Clang 陷阱模式 UBSan 下、
-以及 Linux 的 ASan + UBSan + LSan 下再跑一遍；`test/embed_test.c` 分别链接两种静态库；`test/cli_test.py`
+以及 Linux 的 ASan + UBSan + LSan 下再跑一遍；Linux 上 io_uring 与 epoll 各跑一遍，事件循环另在 TSan 下运行；`test/embed_test.c` 分别链接两种静态库；`test/cli_test.py`
 （CLI 契约，GCC 与 Clang 输出逐字节比对）；`test/interop_parity.py`（Python 的 http.server、http.client 与
 ssl，DNS 服务端，RFC 6455 对端，CONNECT 与 SOCKS5 代理，以及具备 HTTP/2 能力时的 curl）。
-`./build.sh audit` 检查体积、导入表、加固、符号、源码、工作流、deps.lock 与隐私。
+`test/fuzz_entry.c` 是覆盖引导模糊测试的入口，覆盖全部解析器与事件循环的定时器。`./build.sh audit`
+检查体积、导入表、加固、符号、源码、`test/invariants.json` 中的各项上限、工作流、deps.lock 与隐私。
 
 MIT 许可。

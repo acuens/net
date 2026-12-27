@@ -9,7 +9,8 @@
 #   ./build.sh build            build/acuens-net (TLS 1.3), build/libacuens_net.a (anet_*.o only), build/libacuens_tls.a
 #   ./build.sh build-plain      -DANET_NO_TLS: build/acuens-net-plain and build/libacuens_net_plain.a, no TLS at all
 #   ./build.sh test             test_net (vectors, negative cases, loopback servers, TLS, allocation failures, fuzzing)
-#                               full and plain, again under Clang's trapping UBSan and on Linux ASan + UBSan; embed_test
+#                               full and plain, again under Clang's trapping UBSan and on Linux ASan + UBSan, there with
+#                               the event loop on io_uring and on epoll, and TSan for the loop; embed_test
 #                               on both archives; --selftest; test/cli_test.py (GCC against Clang output where both
 #                               exist); test/interop_parity.py (Python's http.server, ssl, DNS, WebSocket and proxy
 #                               peers; curl --http2 when present)
@@ -29,18 +30,18 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 # the CLI's size in bytes, at most: with TLS (Windows GCC / Clang, Linux GCC / Clang, macOS), without
-MAX_WIN_GCC=285000
-MAX_WIN_CLANG=310000
-MAX_LINUX_GCC=275000
-MAX_LINUX_CLANG=305000
-MAX_MACOS=305000
-MAX_WIN_PLAIN_GCC=165000
-MAX_LINUX_PLAIN_GCC=155000
-MAX_PLAIN_CLANG=175000
+MAX_WIN_GCC=305000
+MAX_WIN_CLANG=330000
+MAX_LINUX_GCC=295000
+MAX_LINUX_CLANG=325000
+MAX_MACOS=325000
+MAX_WIN_PLAIN_GCC=185000
+MAX_LINUX_PLAIN_GCC=175000
+MAX_PLAIN_CLANG=195000
 MACOS_MIN=12.0
 GLIBC_MAX=2.34
 WARN=(-std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -ffp-contract=off -Iinclude -Isrc)
-NET_SRC=(src/anet_util.c src/anet_os.c src/anet_url.c src/anet_dns.c src/anet_inflate.c src/anet_conn.c src/anet_proxy.c src/anet_http1.c
+NET_SRC=(src/anet_util.c src/anet_os.c src/anet_loop.c src/anet_url.c src/anet_dns.c src/anet_inflate.c src/anet_conn.c src/anet_proxy.c src/anet_http1.c
     src/anet_h2.c src/anet_sse.c src/anet_ws.c src/anet_client.c src/anet_server.c src/anet_self.c)
 DEP=build/_deps/acuens-tls-v1.0.0
 SAN=(-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all)
@@ -376,7 +377,8 @@ sanitizer_works() {
     local cc=$1
     shift
     echo 'int main(void){return 0;}' >build/san_probe.c
-    "$cc" "$@" -o "build/san_probe$EXE" build/san_probe.c >/dev/null 2>&1 && "./build/san_probe$EXE"
+    # shellcheck disable=SC2086
+    "$cc" "$@" -o "build/san_probe$EXE" build/san_probe.c >/dev/null 2>&1 && ${FIXED:-} "./build/san_probe$EXE" 2>/dev/null
 }
 
 other_compiler() {
@@ -418,7 +420,13 @@ run_tests() {
     deps
     mkdir -p build
     build_test "$cc" "build/test_net$EXE" 0 $(size_flags "$cc")
-    "./build/test_net$EXE" --fuzz "$fuzz" --work build/test-work
+    if [ "$OS" = linux ]; then # everything on both event loops; a kernel without io_uring has the second one only
+        if ./build/test_net --probe io_uring; then ./build/test_net --backend io_uring --fuzz "$fuzz" --work build/test-work
+        else echo "test_net: this kernel does not let io_uring be used, epoll alone"; fi
+        run_quiet build/test_net_epoll.log "epoll: " ./build/test_net --backend epoll --fuzz "$fuzz" --work build/test-work-epoll
+    else
+        "./build/test_net$EXE" --fuzz "$fuzz" --work build/test-work
+    fi
     build_test "$cc" "build/test_net_plain$EXE" 1 $(size_flags "$cc")
     run_quiet build/test_net_plain.log "" "./build/test_net_plain$EXE" --fuzz "$fuzz" --work build/test-work-plain
     if [ "${SANITIZE:-1}" != 0 ]; then
@@ -434,8 +442,24 @@ run_tests() {
             build_test "$cc" build/test_net_asan 0 "${SAN[@]}"
             ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 run_quiet build/test_net_asan.log "ASan + UBSan + LSan: " \
                 ./build/test_net_asan --fuzz "$fuzz" --work build/test-work-asan
+            ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 run_quiet build/test_net_asan_epoll.log "ASan, the event loop on epoll: " \
+                ./build/test_net_asan --loop --backend epoll --work build/test-work-asan
+            # TSan cannot start at some of the addresses a kernel with much randomization picks
+            local FIXED=""
+            if setarch "$(uname -m)" -R true 2>/dev/null; then FIXED="setarch $(uname -m) -R"; fi
+            if sanitizer_works "$cc" -fsanitize=thread; then
+                build_test "$cc" build/test_net_tsan 1 -O1 -g -fsanitize=thread
+                # shellcheck disable=SC2086
+                run_quiet build/test_net_tsan.log "TSan, the event loop: " $FIXED ./build/test_net_tsan --loop --work build/test-work-tsan
+                # shellcheck disable=SC2086
+                run_quiet build/test_net_tsan_epoll.log "TSan, the event loop on epoll: " $FIXED ./build/test_net_tsan --loop --backend epoll \
+                    --work build/test-work-tsan
+            else
+                echo "test_net TSan: this compiler has none"
+            fi
         fi
     fi
+    "$cc" "${WARN[@]}" -DANET_NO_TLS -c -o build/fuzz_entry.o test/fuzz_entry.c
     build_lib
     build_plain_lib
     # embedding: the public header and the archives alone (no -Isrc)
@@ -467,6 +491,52 @@ run_tests() {
 
 # ------------------------------------------------------------------ audit
 
+# macOS without its SDK: every source compiled for it against the headers of this Linux system and a
+# sys/event.h as macOS has it (EV_SET is a statement there); on macOS the build itself is the check
+macos_check() {
+    local c=$1 h=build/macos-headers f p n=0 flags=()
+    [ "$OS" = linux ] || return 0
+    mkdir -p "$h/sys" "$h/bits" "$h/gnu"
+    : >"$h/gnu/stubs-32.h"
+    cat >"$h/sys/event.h" <<'EOF'
+#include <stdint.h>
+#include <sys/types.h>
+struct timespec;
+struct kevent { uintptr_t ident; int16_t filter; uint16_t flags; uint32_t fflags; intptr_t data; void *udata; };
+#define EV_SET(k, a, b, c, d, e, f) do { struct kevent *kev_ = (k); kev_->ident = (a); kev_->filter = (b); kev_->flags = (c); \
+    kev_->fflags = (d); kev_->data = (e); kev_->udata = (f); } while (0)
+int kqueue(void);
+int kevent(int kq, const struct kevent *changes, int n, struct kevent *events, int max, const struct timespec *timeout);
+#define EVFILT_READ (-1)
+#define EVFILT_WRITE (-2)
+#define EVFILT_USER (-10)
+#define EV_ADD 0x0001
+#define EV_DELETE 0x0002
+#define EV_ENABLE 0x0004
+#define EV_CLEAR 0x0020
+#define NOTE_TRIGGER 0x01000000
+EOF
+    for f in FLOAT128 DISTINCT_FLOAT128 FLOAT64X FLOAT64X_LONG_DOUBLE FLOAT16 FLOAT32 FLOAT64 FLOAT32X FLOAT128X DISTINCT_FLOAT16 \
+        DISTINCT_FLOAT32 DISTINCT_FLOAT64 DISTINCT_FLOAT32X DISTINCT_FLOAT64X DISTINCT_FLOAT128X FLOATN_NOT_TYPEDEF; do
+        echo "#define __HAVE_$f 0"
+    done >"$h/bits/floatn.h"
+    flags=(--target=arm64-apple-macos12.0 -Wno-macro-redefined -U__nonnull "-D__$(uname -m)__" -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700
+        -isystem "$h" -isystem "/usr/include/$(uname -m)-linux-gnu" -isystem /usr/include)
+    if ! printf '#include <stdlib.h>\n#include <string.h>\n#include <sys/socket.h>\n#include <sys/event.h>\n#include <pthread.h>\n#include <time.h>\n' |
+        "$c" "${flags[@]}" -std=c99 -x c -fsyntax-only - >/dev/null 2>&1; then
+        echo "audit arm64: arm64-apple-macos12.0 not checked (the headers of this system do not serve for it)"
+        return 0
+    fi
+    for p in "-I$DEP/include" -DANET_NO_TLS; do
+        for f in "${NET_SRC[@]}" src/anet_tls.c; do
+            [ "$p$f" != "-DANET_NO_TLSsrc/anet_tls.c" ] || continue
+            "$c" "${flags[@]}" "${WARN[@]}" "$p" -c -o build/macos-headers/probe.o "$f"
+            n=$((n + 1))
+        done
+    done
+    echo "audit arm64: the library sources compile for arm64-apple-macos12.0, too (kqueue; $n objects, with and without TLS)"
+}
+
 arm64_check() {
     local c d inc="" sys=()
     for c in clang "${CC:-}"; do
@@ -485,10 +555,11 @@ arm64_check() {
         fi
         # shellcheck disable=SC2046
         "$c" --target=aarch64-w64-mingw32 ${sys[@]+"${sys[@]}"} "${WARN[@]}" "-I$DEP/include" -fsyntax-only "${NET_SRC[@]}" src/anet_tls.c src/anet_cli.c \
-            test/embed_test.c test/test_net.c
+            test/embed_test.c test/test_net.c test/fuzz_entry.c
         "$c" --target=aarch64-w64-mingw32 ${sys[@]+"${sys[@]}"} "${WARN[@]}" -DANET_NO_TLS -fsyntax-only "${NET_SRC[@]}" src/anet_cli.c test/test_net.c
         echo "audit arm64: ${#NET_SRC[@]} library sources, the TLS bridge, the CLI and the tests (with and without TLS) compile for" \
             "aarch64-w64-mingw32 with -Werror"
+        macos_check "$c"
         return 0
     done
     echo "audit arm64: skipped (no clang)"

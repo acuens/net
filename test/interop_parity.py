@@ -303,13 +303,25 @@ def dns_answer(q, tcp):
     return struct.pack(">HHHHHH", qid, 0x8180 | (0x200 if tc else 0), 1, len(recs), 0, 0) + question + b"".join(recs)
 
 
+def udp_and_tcp(backlog):
+    """a UDP socket and a TCP listener with one port number: the TCP one may still be in TIME_WAIT, then another"""
+    for left in range(50, -1, -1):
+        u, t = socket.socket(socket.AF_INET, socket.SOCK_DGRAM), socket.socket()
+        try:
+            u.bind(("127.0.0.1", 0))
+            t.bind(("127.0.0.1", u.getsockname()[1]))
+            t.listen(backlog)
+            return u, t
+        except OSError:
+            u.close()
+            t.close()
+            if not left:
+                raise
+
+
 def dns_tests():
-    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    u.bind(("127.0.0.1", 0))
+    u, t = udp_and_tcp(4)
     port = u.getsockname()[1]
-    t = socket.socket()
-    t.bind(("127.0.0.1", port))
-    t.listen(4)
 
     def udp():
         while True:

@@ -202,15 +202,15 @@ static int why(char *buf, size_t cap, const char *reason, const char *thing) {
 static FILE *open_file(const char *path, const char *mode) {
 #if defined(_WIN32)
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
-    wchar_t *w, wm[3];
+    WCHAR *w, wm[3];
     FILE *f;
     if (n <= 0) {
         errno = ENOENT;
         return NULL;
     }
-    if (!(w = (wchar_t *)malloc((size_t)n * sizeof *w))) return NULL;
+    if (!(w = (WCHAR *)malloc((size_t)n * sizeof *w))) return NULL;
     MultiByteToWideChar(CP_UTF8, 0, path, -1, w, n);
-    wm[0] = (wchar_t)mode[0], wm[1] = (wchar_t)mode[1], wm[2] = 0;
+    wm[0] = (WCHAR)mode[0], wm[1] = (WCHAR)mode[1], wm[2] = 0;
     f = _wfopen(w, wm);
     free(w);
     return f;
@@ -860,6 +860,7 @@ static int cmd_serve(const args *a) {
     fbool(&w, "tls", so.cert_pem != 0);
     fbool(&w, "http2", so.http2);
     fint(&w, "served", (long long)anet_server_served(s));
+    fstr(&w, "loop_backend", anet_server_backend(s));
     g_srv = 0;
     anet_server_free(s);
     return flush_out(&w, stdout) || rc < 0;
@@ -1033,16 +1034,100 @@ static int cmd_selftest(const args *a) {
     return rc ? 1 : 0;
 }
 
+/* the event loop alone: timers, then connections of 127.0.0.1 with both ends in it, and what they carry */
+enum { LB_TIMERS = 10000, LB_CONNS = 512, LB_BLOCK = 65536, LB_BLOCKS = 8 };
+static struct lbench {
+    uint8_t block[LB_BLOCK], scrap[LB_BLOCK]; /* every read goes to scrap */
+    anet_loop_handle lh, c[LB_CONNS], s[LB_CONNS];
+    int left[LB_CONNS], fired, accepted, connected, bad;
+    uint64_t moved;
+} LB;
+
+static void lb_tick(anet_loop *l, anet_timer_id id, void *u) { (void)l, (void)id, (void)u, LB.fired++; }
+
+static void lb_wrote(anet_loop *l, anet_loop_op op, int status, size_t n, void *u) {
+    int *left = (int *)u;
+    (void)op, (void)n;
+    if (status) LB.bad = 1;
+    else if (--*left) LB.bad |= anet_loop_write(l, LB.c[left - LB.left], LB.block, LB_BLOCK, 0, lb_wrote, u);
+}
+
+static void lb_read(anet_loop *l, anet_loop_op op, int status, size_t n, void *u) {
+    (void)op;
+    LB.moved += n;
+    LB.bad |= status ? status : anet_loop_read(l, *(anet_loop_handle *)u, LB.scrap, LB_BLOCK, 0, lb_read, u);
+}
+
+static void lb_accept(anet_loop *l, anet_loop_op op, int status, anet_sock *k, const anet_addr *peer, void *u) {
+    (void)op, (void)peer;
+    if (status || anet_loop_attach(l, k, &LB.s[LB.accepted])) {
+        LB.bad = 1;
+        anet_sock_close(k);
+    } else if (++LB.accepted + 32 <= LB_CONNS) {
+        LB.bad |= anet_loop_accept(l, LB.lh, 0, lb_accept, u);
+    }
+}
+
+static void lb_connect(anet_loop *l, anet_loop_op op, int status, void *u) {
+    (void)l, (void)op, (void)u;
+    LB.connected++, LB.bad |= status;
+}
+
+/* v: timers, connections and MB a second; returns the name of the backend */
+static const char *bench_loop(double v[3]) {
+    static anet_timer_id id[LB_TIMERS];
+    anet_loop *l = 0;
+    anet_sock *k = 0;
+    anet_addr ad;
+    const char *name;
+    uint64_t t0 = anet_os_now_ns(), dl = anet_deadline(60000);
+    int i;
+    memset(&LB, 0, sizeof LB);
+    anet_os_fd_room(2 * LB_CONNS + 64);
+    if (anet_loop_new(&l, 0) != ANET_OK) return "";
+    name = anet_loop_backend(l);
+    for (i = 0; i < LB_TIMERS; i++) { /* one that is cancelled, one that fires */
+        LB.bad |= anet_timer_add(l, &id[i], 60000 + (uint64_t)(i * 7919 % 10007), 0, lb_tick, 0);
+        LB.bad |= anet_timer_add(l, 0, 0, 0, lb_tick, 0);
+    }
+    for (i = 0; i < LB_TIMERS; i++) LB.bad |= anet_timer_cancel(l, id[i]);
+    while (!LB.bad && LB.fired < LB_TIMERS && anet_left(dl)) anet_loop_run(l, 100);
+    v[0] = 2e3 * LB_TIMERS / ms_since(t0);
+    anet_addr_parse(&ad, "127.0.0.1:0", 0);
+    t0 = anet_os_now_ns();
+    if (anet_tcp_listen(&k, &ad, 1024) || anet_sock_local(k, &ad) || anet_loop_attach(l, k, &LB.lh)) LB.bad = 1, anet_sock_close(k);
+    for (i = 0; !LB.bad && i < 32; i++) LB.bad |= anet_loop_accept(l, LB.lh, 0, lb_accept, 0);
+    for (i = 0; !LB.bad && i < LB_CONNS; i++) {
+        if ((LB.bad = anet_tcp_open(&k, ad.family)) != 0) break;
+        if ((LB.bad = anet_loop_attach(l, k, &LB.c[i])) != 0) anet_sock_close(k);
+        else LB.bad = anet_loop_connect(l, LB.c[i], &ad, 0, lb_connect, 0);
+    }
+    while (!LB.bad && (LB.connected < LB_CONNS || LB.accepted < LB_CONNS) && anet_left(dl)) anet_loop_run(l, 100);
+    v[1] = 1e3 * LB_CONNS / ms_since(t0);
+    t0 = anet_os_now_ns();
+    for (i = 0; !LB.bad && i < LB_CONNS; i++) {
+        LB.left[i] = LB_BLOCKS;
+        LB.bad |= anet_loop_read(l, LB.s[i], LB.scrap, LB_BLOCK, 0, lb_read, &LB.s[i]);
+        LB.bad |= anet_loop_write(l, LB.c[i], LB.block, LB_BLOCK, 0, lb_wrote, &LB.left[i]);
+    }
+    while (!LB.bad && LB.moved < (uint64_t)LB_CONNS * LB_BLOCKS * LB_BLOCK && anet_left(dl)) anet_loop_run(l, 100);
+    v[2] = (double)LB.moved / 1e3 / ms_since(t0);
+    if (LB.bad || !anet_left(dl)) v[0] = v[1] = v[2] = 0;
+    LB.bad = 1; /* what is still in flight comes back now */
+    anet_loop_free(l);
+    return name;
+}
+
 static int cmd_bench(const args *a) {
-    static const char keys[] = "inflate_mb_s\0\0http1_requests_s\0h2_requests_s\0tls_handshakes_s\0";
+    static const char keys[] = "inflate_mb_s\0\0http1_requests_s\0h2_requests_s\0tls_handshakes_s\0loop_timers_s\0loop_connects_s\0loop_mb_s\0";
     static anet_req rq[32];
     static anet_resp rs[32];
-    double v[5] = {0, 0, 0, 0, 0};
+    double v[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     uint8_t *raw, *gz = 0, *dec;
     size_t n = 4u << 20, gl = 0, dl, i, k;
     uint64_t t0;
     char url[96], where[96];
-    const char *kp = keys;
+    const char *kp;
     anet_server_opts so;
     anet_client_opts co;
     anet_server *s = 0;
@@ -1082,8 +1167,10 @@ static int cmd_bench(const args *a) {
         anet_server_free(s), s = 0;
         anet_free(cert), anet_free(key);
     }
+    kp = bench_loop(v + 5);
     head(&o, "bench", a->json);
-    for (i = 0; i < 5; i++, kp += strlen(kp) + 1)
+    fstr(&o, "loop_backend", kp);
+    for (i = 0, kp = keys; i < 8; i++, kp += strlen(kp) + 1)
         if (*kp) fnum(&o, kp, "%.1f", v[i]);
     return flush_out(&o, stdout);
 }
@@ -1143,7 +1230,7 @@ static int run_main(int argc, char **argv) {
 
 #if defined(_WIN32)
 /* UTF-16 to UTF-8 by hand: a lone surrogate becomes '?', never U+FFFD */
-static char *utf8_of(const wchar_t *w) {
+static char *utf8_of(const WCHAR *w) {
     size_t n = 0, i, o = 0;
     char *s;
     while (w[n]) n++;
@@ -1169,7 +1256,7 @@ static char *utf8_of(const wchar_t *w) {
     return s;
 }
 
-int wmain(int argc, wchar_t **wargv) {
+int wmain(int argc, WCHAR **wargv) {
     char **argv = (char **)calloc((size_t)argc + 1, sizeof(char *));
     int i, rc;
     if (!argv) return 1;

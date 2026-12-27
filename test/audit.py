@@ -2,13 +2,14 @@
 """audit.py - the hard gates of acuens/net, Python standard library only.
 
     audit.py --binaries build --os windows|linux|macos --cli-max N --plain-max N [--glibc-max 2.34]
-    audit.py --source .            layout, includes, system calls only in anet_os.c, no libm, no third-party
+    audit.py --source .            layout, includes, system calls only in anet_os.c and anet_loop.c, no libm, no third-party
                                    code, no copy of acuens/tls, ASCII and LF
     audit.py --workflows .github/workflows
     audit.py --privacy . [--any-author]
     audit.py --deps .              deps.lock pins acuens/tls 1.0.0 exactly; the cache matches it
 """
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -176,29 +177,36 @@ def audit_binaries(d, osname, cli_max, plain_max, glibc_max):
 
 # ---------------------------------------------------------------- source
 
-LIB = ["util", "os", "url", "dns", "inflate", "conn", "proxy", "http1", "h2", "sse", "ws", "client", "server", "self", "tls"]
+LIB = ["util", "os", "loop", "url", "dns", "inflate", "conn", "proxy", "http1", "h2", "sse", "ws", "client", "server", "self", "tls"]
 LAYOUT = ["LICENSE", "README.md", "README_CN.md", "CHANGELOG.md", "AGENTS.md", "deps.lock", "build.sh", ".gitignore", ".gitattributes",
           ".github/workflows/ci.yml", ".github/workflows/release.yml", "docs/ARCHITECTURE.md", "skills/acuens-net/SKILL.md", "include/acuens_net.h",
-          "src/anet_internal.h", "src/anet_cli.c", "test/test_net.c", "test/embed_test.c", "test/cli_test.py", "test/interop_parity.py",
-          "test/audit.py"] + ["src/anet_%s.c" % x for x in LIB]
+          "src/anet_internal.h", "src/anet_os.h", "src/anet_cli.c", "test/test_net.c", "test/embed_test.c", "test/fuzz_entry.c", "test/invariants.json",
+          "test/cli_test.py", "test/interop_parity.py", "test/audit.py"] + ["src/anet_%s.c" % x for x in LIB]
 ALLOWED = {
     "include/acuens_net.h": {"stddef.h", "stdint.h"},
     "src/anet_internal.h": {"acuens_net.h", "string.h"},
-    "src/anet_os.c": {"anet_internal.h", "stdlib.h", "winsock2.h", "ws2tcpip.h", "windows.h", "iphlpapi.h", "errno.h", "fcntl.h", "netinet/in.h",
-                      "netinet/tcp.h", "poll.h", "pthread.h", "sys/socket.h", "sys/stat.h", "sys/types.h", "sys/un.h", "time.h", "unistd.h",
-                      "sys/random.h"},
+    "src/anet_os.h": {"anet_internal.h", "winsock2.h", "ws2tcpip.h", "windows.h", "errno.h", "fcntl.h", "netinet/in.h", "sys/socket.h",
+                      "sys/types.h", "unistd.h"},
+    "src/anet_os.c": {"anet_os.h", "stdlib.h", "iphlpapi.h", "netinet/tcp.h", "poll.h", "pthread.h", "sys/resource.h", "sys/stat.h", "sys/un.h",
+                      "time.h", "sys/random.h"},
+    "src/anet_loop.c": {"anet_os.h", "mswsock.h", "sys/epoll.h", "sys/eventfd.h", "sys/mman.h", "sys/event.h", "time.h"},
     "src/anet_tls.c": {"anet_internal.h", "acuens_tls.h"},
     "src/anet_cli.c": {"anet_internal.h", "errno.h", "signal.h", "stdarg.h", "stdio.h", "stdlib.h", "fcntl.h", "io.h", "windows.h"},
     "test/test_net.c": {"anet_internal.h", "acuens_tls.h", "stdio.h", "stdlib.h", "direct.h", "sys/stat.h"},
+    "test/fuzz_entry.c": {"../src/anet_internal.h", "stdlib.h"},
     "test/embed_test.c": {"acuens_net.h", "stdio.h", "stdlib.h", "string.h"},
 }
 LIBM = re.compile(r"#\s*include\s*<(?:math|tgmath|complex|fenv)\.h>")
 CALLS = re.compile(r"(?<![\w.>])(?:sqrtf?|sinf?|cosf?|tanf?|expf?|exp2f?|logf?|log2f?|log10f?|powf?|floorf?|ceilf?|fabsf?|roundf?|lrintf?|fmodf?)\s*\(")
 THIRD = re.compile(r"#\s*include\s*[<\"](?:winhttp\.h|wininet\.h|schannel\.h|security\.h|sspi\.h|curl/|openssl/|mbedtls/|wolfssl/|gnutls/|nghttp2/|zlib\.h|ares\.h|"
-                   r"sodium)", re.I)
+                   r"sodium|liburing|linux/io_uring\.h|uv\.h|wepoll|event2?/|ev\.h)", re.I)
+UNDOCUMENTED = re.compile(r"Device\\\\*Afd|\bNt[A-Z]\w+\s*\(|\bRtl[A-Z]\w+\s*\(|\bntdll|IOCTL_AFD")
 SYSCALLS = re.compile(r"(?<![\w.>])(?:socket|connect|bind|listen|accept|recv|recvfrom|send|sendto|getsockopt|setsockopt|shutdown|closesocket|WSAPoll|"
                       r"WSAStartup|select|poll|ioctlsocket|fcntl|getaddrinfo|gethostbyname|CreateNamedPipeW|ConnectNamedPipe|CreateFileW|ReadFile|"
-                      r"WriteFile|CreateThread|pthread_create|realpath|open|pread|dlopen)\s*\(")
+                      r"WriteFile|CreateThread|pthread_create|realpath|open|pread|dlopen|recvmsg|sendmsg|epoll_\w+|eventfd|syscall|mmap|munmap|"
+                      r"kqueue|kevent|getsockname|getpeername|CreateIoCompletionPort|GetQueuedCompletionStatus\w*|PostQueuedCompletionStatus|"
+                      r"CancelIo\w*|WSA(?:Recv|Send|Ioctl)\w*|(?:WSA)?GetOverlappedResult|CloseHandle)\s*\(")
+SYS_FILES = ("src/anet_os.c", "src/anet_loop.c")
 LOADLIB = re.compile(r"(?<![\w.>])(?:LoadLibrary\w*|GetProcAddress)\s*\(")
 CLIB = re.compile(r"(?<![\w.>])(?:f?printf|fopen|malloc|calloc|realloc|free|time|getenv)\s*\(")
 
@@ -209,6 +217,28 @@ def banned_words():
 
 
 USER = re.compile(r"(?i)\b" + "de" + "an" + r"\b")
+
+
+def audit_invariants(root, header):
+    """test/invariants.json says what the sources say: every limit, by the file it stands in"""
+    raw = read(os.path.join(root, "test/invariants.json")).decode()
+    inv = json.loads(raw)
+    n = 2
+    check(inv["schema"] == "acuens-invariants/1" and inv["library"] == "acuens-net" and '#define ANET_VERSION "%s"' % inv["version"] in header,
+          "source: test/invariants.json is of another library or version")
+    check(raw.count("\n") <= 80, "source: test/invariants.json has more than 80 lines")
+    said = {k: v for k, v in inv.items() if k.startswith("ANET_")}
+    for where, limits in [("include/acuens_net.h", said)] + [(k, v) for k, v in inv.items() if "." in k]:
+        text = read(os.path.join(root, where)).decode()
+        for name, value in limits.items():
+            n += 1
+            m = re.search(r"^%s=(\S+)$" % name if where == "build.sh" else r"^#define %s \(?(0x[0-9a-fA-F]+|\d+)u?(?: << (\d+)\))?" % name, text, re.M)
+            got = None if not m else float(m.group(1)) if where == "build.sh" else int(m.group(1), 0) << int(m.group(2) or 0)
+            check(got == value, "source: %s of %s is %s, test/invariants.json says %s" % (name, where, got, value))
+    for name, value in inv["defaults"].items():
+        n += 1
+        check(re.search(r"\b%s\b[^\n]*(?:\n[^\n]*)?\(0: %s\)" % (name, value), header), "source: acuens_net.h does not say that %s is %s by default" % (name, value))
+    return n
 
 
 def audit_source(root):
@@ -241,18 +271,20 @@ def audit_source(root):
         code = code_only(text)
         inc = re.findall(r"^\s*#\s*include\s*[<\"]([^>\"]+)[>\"]", text, re.M)
         allow = ALLOWED.get(f, {"anet_internal.h"})
-        n += 7
+        n += 9
         check(not [i for i in inc if i not in allow], "source: %s includes %s" % (f, [i for i in inc if i not in allow]))
         check(not LIBM.search(text) and not CALLS.search(code), "source: %s uses libm" % f)
         check(not THIRD.search(text), "source: %s includes a third-party or OS HTTP / TLS library" % f)
         lib = f.startswith("src/") and f != "src/anet_cli.c"
-        check(not lib or f == "src/anet_os.c" or not SYSCALLS.search(code), "source: %s makes a system call (only anet_os.c may): %s" % (
+        check(not lib or f in SYS_FILES or not SYSCALLS.search(code), "source: %s makes a system call (only anet_os.c and anet_loop.c may): %s" % (
             f, SYSCALLS.search(code).group(0) if SYSCALLS.search(code) else ""))
         check(f == "src/anet_os.c" or not LOADLIB.search(code), "source: %s loads a library (only anet_os.c may)" % f)
         check(not lib or f == "src/anet_os.c" or not CLIB.search(code), "source: %s calls the C library directly (only anet_os.c and the CLI may)" % f)
+        check(not UNDOCUMENTED.search(text), "source: %s uses an undocumented interface of the system" % f)
+        check("wchar_t" not in code or not f.startswith("src/"), "source: %s: WCHAR, not wchar_t (-Wc++-compat)" % f)
         check("_GNU_SOURCE" not in text and "__int128" not in code, "source: %s defines _GNU_SOURCE or uses __int128" % f)
     h = read(os.path.join(root, "include/acuens_net.h")).decode()
-    check('#define ANET_VERSION "1.0.1"' in h and '#define ANET_SCHEMA "acuens-net/1"' in h and 'extern "C"' in h, "source: version, schema, extern C")
+    check('#define ANET_VERSION "1.1.0"' in h and '#define ANET_SCHEMA "acuens-net/1"' in h and 'extern "C"' in h, "source: version, schema, extern C")
     check("winsock" not in h.lower() and "sys/socket" not in h and "acuens_tls" not in h, "source: the public header leaks an OS or TLS header")
     for fn in ("anet_init", "anet_cleanup", "anet_set_allocator", "anet_has_tls", "anet_now_ms", "anet_selftest", "anet_strerror", "anet_addr_parse",
                "anet_addr_format", "anet_tcp_connect", "anet_tcp_connect_happy", "anet_tcp_listen", "anet_tcp_accept", "anet_tcp_read", "anet_tcp_write",
@@ -262,9 +294,13 @@ def audit_source(root):
                "anet_url_decode", "anet_inflate_new", "anet_inflate_run", "anet_inflate_free", "anet_client_new", "anet_client_do",
                "anet_client_do_many", "anet_h2_new", "anet_h2_recv", "anet_h2_request", "anet_hpack_encode", "anet_hpack_decode", "anet_sse_new",
                "anet_sse_feed", "anet_ws_connect", "anet_ws_send", "anet_ws_recv", "anet_server_new", "anet_server_run", "anet_server_respond",
-               "anet_server_file", "anet_server_ws_accept"):
+               "anet_server_file", "anet_server_ws_accept", "anet_tcp_open", "anet_loop_new", "anet_loop_free", "anet_loop_backend", "anet_loop_run",
+               "anet_loop_wake", "anet_loop_stop", "anet_loop_stats_get", "anet_timer_add", "anet_timer_cancel", "anet_loop_attach", "anet_loop_sock",
+               "anet_loop_accept", "anet_loop_connect", "anet_loop_read", "anet_loop_write", "anet_loop_recvfrom", "anet_loop_sendto",
+               "anet_loop_cancel", "anet_loop_close"):
         n += 1
         check(re.search(r"\b%s\(" % fn, h), "source: acuens_net.h lacks %s" % fn)
+    n += audit_invariants(root, h)
     sh = read(os.path.join(root, "build.sh")).decode()
     for pat, what in ((r"declare -A", "associative arrays"), (r"\$\{\w+,,\}|\$\{\w+\^\^\}", "case conversion"), (r"\bmapfile\b|\breadarray\b", "mapfile"),
                       (r"\|&|&>>", "|& or &>>"), (r"(?<![\w-])-lm\b", "-lm"), (r"/home/|(?<![A-Za-z])[A-Za-z]:[\\/]", "a machine path"), (r"\bcoproc\b", "coproc")):
@@ -287,8 +323,8 @@ def audit_source(root):
     check(90 <= skill.count("\n") <= 140, "source: SKILL.md has %d lines (about 100 to 130)" % skill.count("\n"))
     if not FAILS:
         print("audit source: layout of %d files; no copy of acuens/tls tracked; headers on the allow-list (the public header: stddef.h and "
-              "stdint.h, no OS or TLS header); every system call in anet_os.c; LoadLibrary only there; no C library call in the library "
-              "outside anet_os.c; acuens_tls.h only in anet_tls.c; no math.h, libm call, -lm, _GNU_SOURCE, __int128, third-party, HTTP or "
+              "stdint.h, no OS or TLS header); every system call in anet_os.c and anet_loop.c, documented ones only; LoadLibrary only in "
+              "anet_os.c; no C library call in the library outside of it; every limit as in test/invariants.json; acuens_tls.h only in anet_tls.c; no math.h, libm call, -lm, _GNU_SOURCE, __int128, third-party, HTTP or "
               "TLS library; no private name or user name; the public API complete; Bash 3.2-safe build.sh, scripts executable in git; ASCII "
               "sources, UTF-8 docs and tests, LF everywhere (%d checks)" % (len(LAYOUT), n))
 

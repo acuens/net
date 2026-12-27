@@ -1,17 +1,19 @@
 # acuens/net
 
-Networking in pure C99 with no third-party code: async-free DNS, HTTP/1.1 and HTTP/2 (HPACK), SSE,
-WebSocket, a server, proxies and local IPC, over the operating system's sockets, with TLS 1.3 from
-[acuens/tls](https://github.com/acuens/tls) (post-quantum X25519MLKEM768 first). One static library,
-one header, one command-line program of about 250 KB with TLS (about 150 KB without).
+Networking in pure C99 with no third-party code: an event loop (IOCP, io_uring, epoll, kqueue), DNS,
+HTTP/1.1 and HTTP/2 (HPACK), SSE, WebSocket, a server, proxies and local IPC, over the operating
+system's sockets, with TLS 1.3 from [acuens/tls](https://github.com/acuens/tls) (post-quantum
+X25519MLKEM768 first). One static library, one header, one command-line program of about 265 KB with
+TLS (about 170 KB without).
 
-It replaces libcurl, WinHTTP, WinINet, nghttp2, zlib and c-ares for the Acuens tools: streaming LLM
+It replaces libcurl, WinHTTP, WinINet, nghttp2, zlib, c-ares and libuv for the Acuens tools: streaming LLM
 APIs over HTTPS, HTTP/2 and SSE; Git hosting and registry APIs; WebSocket consoles; Docker-style
 APIs over Unix sockets and named pipes; the DNS codec and non-blocking sockets of a user-mode NAT.
 
 | Layer | What | Where |
 |---|---|---|
 | 0 | addresses (RFC 5952), non-blocking TCP with deadlines, Happy Eyeballs (RFC 8305), UDP, one poller (WSAPoll / poll) for sockets and IPC, Unix domain sockets and Windows named pipes, HTTP CONNECT and SOCKS5 (RFC 1928 / 1929) | `src/anet_os.c`, `src/anet_proxy.c` |
+| 0 | the event loop: timers, TCP, UDP and IPC operations that are started and called back when done, on I/O completion ports, io_uring (epoll where it is missing) or kqueue | `src/anet_loop.c` |
 | 1 | a Sans-I/O RFC 1035 codec (A, AAAA, CNAME, PTR, TXT, SRV), a resolver: IP literals, localhost, the hosts file, the system's servers, A + AAAA at once over UDP, TCP when truncated (RFC 7766) | `src/anet_dns.c` |
 | 2 | RFC 3986 URLs and references; streaming inflate (raw, zlib, gzip, members in a row) with an output limit | `src/anet_url.c`, `src/anet_inflate.c` |
 | 3 | TLS 1.3 through acuens/tls's zero-copy Sans-I/O buffers; SNI, ALPN, system roots plus your CA | `src/anet_tls.c` |
@@ -85,6 +87,32 @@ anet_client_free(c);
 anet_cleanup();
 ```
 
+Many connections in one thread, the same code on every system:
+
+```c
+static char buf[4096];
+
+static void on_read(anet_loop *l, anet_loop_op op, int status, size_t n, void *user) {
+    anet_loop_handle h = *(anet_loop_handle *)user;
+    if (status != ANET_OK) anet_loop_close(l, h, 0, 0);          /* the end of the stream, an error */
+    else printf("%.*s", (int)n, buf), anet_loop_read(l, h, buf, sizeof buf, 0, on_read, user);
+}
+
+static void on_connect(anet_loop *l, anet_loop_op op, int status, void *user) {
+    anet_loop_handle h = *(anet_loop_handle *)user;
+    if (status == ANET_OK) anet_loop_read(l, h, buf, sizeof buf, 0, on_read, user);
+    else anet_loop_close(l, h, 0, 0);
+}
+
+/* ... */
+anet_loop_new(&l, 0);                                            /* iocp, io_uring, epoll or kqueue */
+anet_tcp_open(&s, addr.family);
+anet_loop_attach(l, s, &h);                                      /* the loop owns s from here on */
+anet_loop_connect(l, h, &addr, 0, on_connect, &h);
+while (anet_loop_run(l, 1000) != ANET_CLOSED) {}                 /* until anet_loop_stop(l) */
+anet_loop_free(l);
+```
+
 Link `libacuens_net.a libacuens_tls.a` (Windows: `-lws2_32 -lbcrypt`) or `libacuens_net_plain.a`
 (Windows: `-lws2_32`). Linux needs nothing else (glibc 2.34 has pthreads in libc).
 
@@ -92,10 +120,13 @@ Link `libacuens_net.a libacuens_tls.a` (Windows: `-lws2_32 -lbcrypt`) or `libacu
 
 `./build.sh test` runs `test/test_net.c` (RFC vectors, negative cases, real sockets on 127.0.0.1, TLS
 with a test PKI, allocation failures at every point, 5,000 mutations per parser) with and without TLS,
-again under Clang's trapping UBSan and on Linux under ASan + UBSan + LSan; `test/embed_test.c` on both
+again under Clang's trapping UBSan and on Linux under ASan + UBSan + LSan, there once on io_uring and once
+on epoll, the event loop also under TSan; `test/embed_test.c` on both
 archives; `test/cli_test.py` (the CLI contract, GCC against Clang output byte for byte);
 `test/interop_parity.py` (Python's http.server, http.client and ssl, a DNS server, RFC 6455 peers,
-CONNECT and SOCKS5 proxies, and curl over HTTP/2 when it has it). `./build.sh audit` checks sizes,
-imports, hardening, symbols, sources, workflows, deps.lock and privacy.
+CONNECT and SOCKS5 proxies, and curl over HTTP/2 when it has it). `test/fuzz_entry.c` is the target for a
+coverage-guided fuzzer: every parser and the event loop's timers. `./build.sh audit` checks sizes,
+imports, hardening, symbols, sources, the limits in `test/invariants.json`, workflows, deps.lock and
+privacy.
 
 MIT License.

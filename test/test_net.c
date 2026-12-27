@@ -8,7 +8,9 @@
  * test PKI (and wrong names, expired and untrusted certificates refused); allocation failures
  * injected at every point; mutation fuzzing of every parser; a leak count over everything.
  *
- *   test_net [--fuzz N] [--work DIR] [--quick]
+ *   test_net [--fuzz N] [--work DIR] [--quick] [--backend epoll|io_uring|iocp|kqueue] [--loop]
+ *       --backend: every event loop is this one, the servers' too; --loop: the event loop's tests only
+ *   test_net --probe io_uring     0 when this system has it
  *   test_net --write-pki DIR      root.pem, leaf.pem, leaf.key, expired.pem, other.pem (TLS builds)
  */
 #include "anet_internal.h"
@@ -140,6 +142,7 @@ static const char PLAIN_HEX[] =
 
 static anet_mutex *mu;
 static long n_alloc, n_free, calls, fail_at = -1, injected, seq;
+static size_t now_bytes, peak;
 
 /* every live block on a list: its size and its sequence number, for reports of leaks */
 typedef struct blk {
@@ -160,6 +163,7 @@ static void *t_alloc(void *ctx, size_t n) {
     if (fail || !(h = (blk *)malloc(n + sizeof(blk) + 16))) return NULL;
     anet_mutex_lock(mu);
     h->size = n, h->seq = ++seq;
+    if ((now_bytes += n) > peak) peak = now_bytes;
     h->next = head_blk.next, h->prev = &head_blk;
     head_blk.next->prev = h, head_blk.next = h;
     n_alloc++;
@@ -172,6 +176,7 @@ static void t_free(void *ctx, void *p) {
     (void)ctx;
     anet_mutex_lock(mu);
     h->prev->next = h->next, h->next->prev = h->prev;
+    now_bytes -= h->size;
     n_free++;
     anet_mutex_unlock(mu);
     free(h);
@@ -2127,6 +2132,1050 @@ static void test_ipc(void) {
     CHECK(anet_ipc_connect(&c, name, 200) != ANET_OK, "IPC connect after the listener closed");
 }
 
+/* ------------------------------------------------------------------ the event loop */
+
+static const char *loop_name; /* --backend: every loop here must be this one */
+static int lorder;            /* callbacks so far, for their order */
+
+typedef struct lrec { /* what a callback said */
+    int calls, status, order;
+    size_t n;
+    uint64_t id;
+    anet_sock *client;
+    anet_addr peer;
+} lrec;
+
+static void lsaw(lrec *r, uint64_t id, int status, size_t n) { r->calls++, r->id = id, r->status = status, r->n = n, r->order = ++lorder; }
+static void on_io(anet_loop *l, anet_loop_op op, int status, size_t n, void *u) { (void)l, lsaw((lrec *)u, op, status, n); }
+static void on_conn(anet_loop *l, anet_loop_op op, int status, void *u) { (void)l, lsaw((lrec *)u, op, status, 0); }
+static void on_shut(anet_loop *l, anet_loop_handle h, void *u) { (void)l, lsaw((lrec *)u, h, 0, 0); }
+static void on_tick(anet_loop *l, anet_timer_id id, void *u) { (void)l, lsaw((lrec *)u, id, 0, 0); }
+static void on_accept(anet_loop *l, anet_loop_op op, int status, anet_sock *c, const anet_addr *peer, void *u) {
+    lrec *r = (lrec *)u;
+    (void)l, lsaw(r, op, status, 0);
+    r->client = c, r->peer = *peer;
+}
+static void on_dgram(anet_loop *l, anet_loop_op op, int status, size_t n, const anet_addr *from, void *u) {
+    (void)l, lsaw((lrec *)u, op, status, n);
+    ((lrec *)u)->peer = *from;
+}
+
+/* turns of l until *v is want at least; 0 when that takes longer than ms */
+static int spin(anet_loop *l, const int *v, int want, int ms) {
+    uint64_t dl = anet_deadline(ms);
+    while (*v < want && anet_left(dl))
+        if (anet_loop_run(l, ANET_MIN(anet_left(dl), 200)) < 0) break;
+    return *v >= want;
+}
+
+static anet_loop *loop_new(void) {
+    anet_loop *l = 0;
+    int rc = anet_loop_new(&l, 0);
+    CHECK(rc == ANET_OK && l, "a loop: %s", anet_strerror(rc));
+    return l;
+}
+
+static uint32_t in_flight(anet_loop *l) {
+    anet_loop_stats st;
+    anet_loop_stats_get(l, &st);
+    return st.in_flight_ops;
+}
+
+static int listen_on(anet_loop *l, const char *at, anet_loop_handle *h, anet_addr *a) {
+    anet_sock *s = 0;
+    int rc;
+    anet_addr_parse(a, at, 0);
+    if ((rc = anet_tcp_listen(&s, a, 512)) != 0) return rc;
+    anet_sock_local(s, a);
+    if ((rc = anet_loop_attach(l, s, h)) != 0) anet_sock_close(s);
+    return rc;
+}
+
+/* a connected pair in the loop: 0 the client, 1 the server */
+static int loop_pair(anet_loop *l, const char *at, anet_loop_handle h[2]) {
+    anet_loop_handle lh = 0;
+    anet_sock *s = 0;
+    anet_addr a;
+    lrec ac, cn;
+    int rc;
+    memset(&ac, 0, sizeof ac), memset(&cn, 0, sizeof cn);
+    h[0] = h[1] = 0;
+    if ((rc = listen_on(l, at, &lh, &a)) != 0) return rc;
+    if (!rc) rc = anet_loop_accept(l, lh, 0, on_accept, &ac);
+    if (!rc) rc = anet_tcp_open(&s, a.family);
+    if (!rc && (rc = anet_loop_attach(l, s, &h[0])) != 0) anet_sock_close(s);
+    if (!rc) rc = anet_loop_connect(l, h[0], &a, 0, on_conn, &cn);
+    if (!rc && (!spin(l, &cn.calls, 1, 5000) || !spin(l, &ac.calls, 1, 5000))) rc = ANET_ERR_TIMEOUT;
+    if (!rc) rc = cn.status ? cn.status : ac.status;
+    if (!rc) rc = anet_loop_attach(l, ac.client, &h[1]);
+    if (rc && ac.client) anet_sock_close(ac.client);
+    memset(&cn, 0, sizeof cn);
+    anet_loop_close(l, lh, on_shut, &cn), spin(l, &cn.calls, 1, 5000);
+    return rc;
+}
+
+static void test_loop_timers(void) {
+    static lrec r[64], many[2000];
+    anet_loop *l = loop_new();
+    anet_timer_id id[64], one;
+    anet_loop_stats st;
+    uint64_t t0;
+    int i, ok, n;
+    if (!l) return;
+    memset(r, 0, sizeof r);
+    CHECK(!loop_name || !strcmp(anet_loop_backend(l), loop_name), "the backend is %s", anet_loop_backend(l));
+    t0 = anet_now_ms();
+    CHECK(anet_loop_run(l, 60) == 0 && anet_now_ms() - t0 >= 59, "nothing to do: the whole wait");
+    CHECK(anet_loop_run(l, 0) == 0, "no wait at all");
+    /* at once, in order; one added by a callback waits for the next turn */
+    for (i = 0; i < 5; i++) anet_timer_add(l, &id[i], 0, 0, on_tick, &r[i]);
+    n = anet_loop_run(l, 1000);
+    for (ok = 1, i = 0; i < 5; i++) ok &= r[i].calls == 1 && r[i].id == id[i] && (!i || r[i].order == r[i - 1].order + 1);
+    CHECK(ok && n == 5, "five timers of 0 ms in one turn, in order: %d", n);
+    /* three callbacks are not ANET_CLOSED */
+    for (i = 0; i < 3; i++) anet_timer_add(l, 0, 0, 0, on_tick, &r[i]);
+    CHECK((n = anet_loop_run(l, 1000)) == 4, "a turn of three callbacks: %d", n);
+    /* never early; the same time in the order they were added, whatever the order around them */
+    memset(r, 0, sizeof r);
+    t0 = anet_now_ms();
+    anet_timer_add(l, 0, 45, 0, on_tick, &r[9]);
+    for (i = 0; i < 6; i++) anet_timer_add(l, 0, 30, 0, on_tick, &r[i]);
+    anet_timer_add(l, 0, 15, 0, on_tick, &r[8]);
+    CHECK(spin(l, &r[5].calls, 1, 2000) && anet_now_ms() - t0 >= 30 && r[8].order < r[0].order, "not before 30 ms, the earlier one first");
+    CHECK(spin(l, &r[9].calls, 1, 2000) && anet_now_ms() - t0 >= 45 && r[9].order > r[5].order, "the later one last");
+    for (ok = 1, i = 1; i < 6; i++) ok &= r[i].order > r[i - 1].order;
+    CHECK(ok, "timers due at the same time fire in the order they were added");
+    /* cancelled: the top of the heap, the middle, the end; the rest in order */
+    memset(r, 0, sizeof r);
+    for (i = 0; i < 20; i++) anet_timer_add(l, &id[i], (uint64_t)(10 + i), 0, on_tick, &r[i]);
+    CHECK(anet_timer_cancel(l, id[0]) == ANET_OK && anet_timer_cancel(l, id[9]) == ANET_OK && anet_timer_cancel(l, id[19]) == ANET_OK, "three cancelled");
+    CHECK(anet_timer_cancel(l, id[9]) == ANET_CLOSED && anet_timer_cancel(l, 0) == ANET_CLOSED, "cancelled again: gone");
+    CHECK(spin(l, &r[18].calls, 1, 2000), "the last one left");
+    for (ok = 1, n = 0, i = 0; i < 20; i++) ok &= r[i].calls == (i != 0 && i != 9 && i != 19) && (!r[i].calls || r[i].order > n), n = r[i].calls ? r[i].order : n;
+    CHECK(ok, "the others fired once, in order");
+    CHECK(anet_timer_cancel(l, id[5]) == ANET_CLOSED, "one that fired is gone");
+    /* an old id never cancels the timer in its slot */
+    anet_timer_add(l, &one, 10, 0, on_tick, &r[40]);
+    CHECK((uint32_t)one == (uint32_t)id[18] || one != id[18], "a slot again");
+    for (i = 0; i < 20; i++) anet_timer_cancel(l, id[i]);
+    CHECK(spin(l, &r[40].calls, 1, 2000), "an old id left the new timer alone");
+    /* delays at the end of 64 bits */
+    CHECK(anet_timer_add(l, &id[0], UINT64_MAX, 0, on_tick, &r[41]) == ANET_OK && anet_timer_add(l, &id[1], UINT64_MAX - 5, UINT64_MAX, on_tick, &r[41]) == ANET_OK &&
+              anet_timer_add(l, &id[2], 0, UINT64_MAX, on_tick, &r[42]) == ANET_OK,
+          "endless timers");
+    CHECK(anet_loop_run(l, 20) == 1 && anet_loop_run(l, 20) == 0 && r[42].calls == 1 && !r[41].calls, "they never come");
+    for (i = 0; i < 3; i++) CHECK(anet_timer_cancel(l, id[i]) == ANET_OK, "an endless timer cancelled");
+    /* repeating: its beat stays, beats missed are skipped */
+    memset(r, 0, sizeof r);
+    t0 = anet_now_ms();
+    anet_timer_add(l, &one, 10, 10, on_tick, &r[0]);
+    CHECK(spin(l, &r[0].calls, 5, 3000) && anet_now_ms() - t0 >= 50 && r[0].id == one, "five beats of 10 ms");
+    anet_sleep_ms(120);
+    n = r[0].calls;
+    anet_loop_run(l, 0);
+    CHECK(r[0].calls == n + 1 && anet_loop_run(l, 0) <= 1 && r[0].calls <= n + 2, "a dozen beats missed are one: %d", r[0].calls - n);
+    CHECK(anet_timer_cancel(l, one) == ANET_OK && anet_loop_run(l, 30) == 0, "it stops when cancelled");
+    /* many, random */
+    memset(many, 0, sizeof many);
+    {
+        static anet_timer_id mid[2000];
+        static uint64_t due[2000];
+        int left = 0;
+        t0 = anet_now_ms();
+        for (i = 0; i < 2000; i++) due[i] = rnd() % 150, anet_timer_add(l, &mid[i], due[i], 0, on_tick, &many[i]);
+        for (i = 0; i < 2000; i += 3) anet_timer_cancel(l, mid[i]);
+        anet_loop_stats_get(l, &st);
+        CHECK(st.timers == 1333, "timers of the loop: %u", (unsigned)st.timers);
+        while (st.timers && anet_now_ms() - t0 < 5000) anet_loop_run(l, 50), anet_loop_stats_get(l, &st);
+        for (ok = 1, i = 0; i < 2000; i++) ok &= many[i].calls == (i % 3 != 0), left += many[i].calls;
+        CHECK(ok && !st.timers, "1333 of 2000 timers fired: %d", left);
+    }
+    CHECK(anet_timer_add(l, 0, 0, 0, 0, 0) == ANET_ERR_ARG && anet_timer_add(0, 0, 0, 0, on_tick, 0) == ANET_ERR_ARG && anet_timer_cancel(0, 1) == ANET_ERR_ARG, "timer arguments");
+    anet_timer_add(l, 0, 5, 5, on_tick, &r[1]);
+    anet_loop_free(l); /* with a timer still there */
+    CHECK(!r[1].calls, "timers end silently with the loop");
+}
+
+static void test_loop_args(void) {
+    anet_loop_opts o;
+    anet_loop *l = 0, *l2 = 0;
+    anet_sock *s = 0, *u = 0, *c = 0;
+    anet_loop_handle h[4], x;
+    anet_addr a, b;
+    anet_loop_op op[4];
+    lrec r;
+    char buf[8];
+    size_t n;
+    int i, k = 0;
+    memset(&r, 0, sizeof r);
+    CHECK(anet_loop_new(0, 0) == ANET_ERR_ARG, "no place for the loop");
+    memset(&o, 0, sizeof o);
+    for (i = 1; i <= 4; i++) {
+        o.backend = i;
+        if (anet_loop_new(&l, &o) != ANET_OK) {
+            CHECK(!l, "no loop left behind");
+            continue;
+        }
+        k++;
+        CHECK(anet_loop_run(l, 1) == 0, "backend %d turns", i);
+        anet_loop_free(l), l = 0;
+    }
+    CHECK(k >= 1 && k <= 2, "%d backends here", k);
+    o.backend = 5;
+    CHECK(anet_loop_new(&l, &o) == ANET_ERR_ARG, "an unknown backend");
+    o.backend = 0, o.max_handles = 2, o.max_ops = 3, o.max_timers = 2, o.ring_entries = 5000;
+    CHECK(anet_loop_new(&l, &o) == ANET_OK && anet_loop_new(&l2, 0) == ANET_OK, "a small loop");
+    if (!l || !l2) return;
+    CHECK(anet_timer_add(l, 0, 9999, 0, on_tick, &r) == ANET_OK && anet_timer_add(l, 0, 9999, 0, on_tick, &r) == ANET_OK &&
+              anet_timer_add(l, 0, 9999, 0, on_tick, &r) == ANET_ERR_LIMIT,
+          "max_timers");
+    CHECK(listen_on(l, "127.0.0.1:0", &h[0], &a) == ANET_OK && anet_udp_open(&u, ANET_AF_INET) == ANET_OK && anet_loop_attach(l, u, &h[1]) == ANET_OK, "two handles");
+    CHECK(anet_tcp_open(&s, ANET_AF_INET) == ANET_OK && anet_loop_attach(l, s, &h[2]) == ANET_ERR_LIMIT && !h[2], "max_handles");
+    for (i = 0; i < 3; i++) CHECK(anet_loop_recvfrom(l, h[1], buf, sizeof buf, &op[i], on_dgram, &r) == ANET_OK && op[i], "operation %d", i);
+    CHECK(anet_loop_recvfrom(l, h[1], buf, sizeof buf, &op[3], on_dgram, &r) == ANET_ERR_LIMIT && !op[3] && in_flight(l) == 3, "max_ops");
+    for (i = 0; i < 3; i++) CHECK(anet_loop_cancel(l, op[i]) == ANET_OK, "cancel %d", i);
+    CHECK(!r.calls && spin(l, &r.calls, 3, 3000) && r.status == ANET_CLOSED && !in_flight(l), "called back later, by a turn");
+    /* the socket not taken is still the caller's, in every way */
+    b = a, b.port = a.port;
+    CHECK(anet_loop_attach(l2, s, &h[2]) == ANET_OK && anet_loop_attach(l2, s, &x) == ANET_ERR_STATE && anet_loop_attach(l, s, &x) == ANET_ERR_STATE, "one loop per socket");
+    CHECK(anet_loop_sock(l2, h[2]) == s && !anet_loop_sock(l2, h[2] + ((uint64_t)1 << 32)) && !anet_loop_sock(l2, 0) && !anet_loop_sock(0, 1), "its socket");
+    CHECK(anet_loop_read(l2, h[2], buf, 1, 0, on_io, &r) == ANET_ERR_STATE && anet_loop_write(l2, h[2], buf, 1, 0, on_io, &r) == ANET_ERR_STATE, "not connected yet");
+    CHECK(anet_loop_accept(l2, h[2], 0, on_accept, &r) == ANET_ERR_STATE && anet_loop_recvfrom(l2, h[2], buf, 1, 0, on_dgram, &r) == ANET_ERR_STATE &&
+              anet_loop_connect(l, h[0], &a, 0, on_conn, &r) == ANET_ERR_STATE && anet_loop_read(l, h[0], buf, 1, 0, on_io, &r) == ANET_ERR_STATE &&
+              anet_loop_write(l, h[1], buf, 1, 0, on_io, &r) == ANET_ERR_STATE,
+          "operations of another kind of handle");
+    anet_addr_parse(&b, "[::1]:9", 0);
+    CHECK(anet_loop_connect(l2, h[2], &b, 0, on_conn, &r) == ANET_ERR_ARG && anet_loop_sendto(l, h[1], "x", 1, &b, 0, on_io, &r) == ANET_ERR_ARG, "an address of the other family");
+    CHECK(anet_loop_read(l2, h[2], 0, 1, 0, on_io, &r) == ANET_ERR_ARG && anet_loop_read(l2, h[2], buf, 0, 0, on_io, &r) == ANET_ERR_ARG &&
+              anet_loop_read(l2, h[2], buf, 1, 0, 0, &r) == ANET_ERR_ARG && anet_loop_write(l2, h[2], 0, 1, 0, on_io, &r) == ANET_ERR_ARG &&
+              anet_loop_read(0, h[2], buf, 1, 0, on_io, &r) == ANET_ERR_ARG && anet_loop_connect(l2, h[2], 0, 0, on_conn, &r) == ANET_ERR_ARG &&
+              anet_loop_recvfrom(l, h[1], buf, 0, 0, on_dgram, &r) == ANET_ERR_ARG && anet_loop_sendto(l, h[1], big, 65508, &a, 0, on_io, &r) == ANET_ERR_ARG &&
+              anet_loop_attach(l, 0, &x) == ANET_ERR_ARG && anet_loop_attach(0, s, &x) == ANET_ERR_ARG,
+          "operation arguments");
+    CHECK(anet_loop_run(l, -1) == ANET_ERR_ARG && anet_loop_run(0, 0) == ANET_ERR_ARG && anet_loop_wake(0) == ANET_ERR_ARG && anet_loop_cancel(0, 1) == ANET_ERR_ARG &&
+              anet_loop_close(0, 1, 0, 0) == ANET_ERR_ARG,
+          "loop arguments");
+    CHECK(anet_tcp_open(0, 4) == ANET_ERR_ARG && anet_tcp_open(&c, 5) == ANET_ERR_ARG && !c, "anet_tcp_open arguments");
+    /* the direct calls on what a loop has */
+    CHECK(anet_tcp_read(s, buf, 1, &n, 0) == ANET_ERR_STATE && anet_tcp_write(s, buf, 1, &n, 0) == ANET_ERR_STATE &&
+              anet_tcp_accept(anet_loop_sock(l, h[0]), &c, 0, 0) == ANET_ERR_STATE && anet_udp_send(u, "x", 1, &a) == ANET_ERR_STATE &&
+              anet_udp_recv(u, buf, 1, &n, 0, 0) == ANET_ERR_STATE,
+          "direct calls refused");
+    anet_sock_close(s);
+    CHECK(anet_loop_sock(l2, h[2]) == s, "anet_sock_close leaves it alone");
+    memset(&r, 0, sizeof r);
+    CHECK(anet_loop_close(l2, h[2], on_shut, &r) == ANET_OK && anet_loop_close(l2, h[2], on_shut, &r) == ANET_CLOSED && !r.calls, "closed once");
+    CHECK(anet_loop_connect(l2, h[2], &a, 0, on_conn, &r) == ANET_ERR_STATE, "nothing new on a closing handle");
+    CHECK(spin(l2, &r.calls, 1, 2000) && r.id == h[2] && !anet_loop_sock(l2, h[2]), "on_close, then the handle is gone");
+    anet_loop_run(l2, 0);
+    CHECK(r.calls == 1, "on_close once");
+    anet_loop_free(l), anet_loop_free(l2), anet_loop_free(0);
+}
+
+static void test_loop_tcp(const char *at) {
+    static uint8_t in[sizeof big];
+    static lrec w[16], rd[16];
+    anet_loop *l = loop_new();
+    anet_loop_handle h[2], x = 0, lh;
+    anet_loop_op op;
+    anet_sock *s = 0;
+    anet_addr a, b, p;
+    lrec r;
+    size_t got, k;
+    int rc, i, ok;
+    if (!l) return;
+    if ((rc = loop_pair(l, at, h)) != 0) {
+        CHECK(at[0] == '[', "%s: connected (%s)", at, anet_strerror(rc)); /* IPv6 where the machine has it */
+        anet_loop_free(l);
+        return;
+    }
+    CHECK(anet_sock_local(anet_loop_sock(l, h[0]), &a) == ANET_OK && anet_sock_peer(anet_loop_sock(l, h[1]), &p) == ANET_OK && a.port == p.port &&
+              anet_sock_peer(anet_loop_sock(l, h[0]), &b) == ANET_OK && b.family == a.family,
+          "%s: both ends know each other", at);
+    /* 16 writes and 16 reads queued: in order, each once */
+    memset(w, 0, sizeof w), memset(rd, 0, sizeof rd);
+    for (ok = 1, i = 0; i < 16; i++) ok &= anet_loop_read(l, h[1], in + i * 100, 100, 0, on_io, &rd[i]) == ANET_OK;
+    for (i = 0; i < 16; i++) ok &= anet_loop_write(l, h[0], big + i * 100, 100, 0, on_io, &w[i]) == ANET_OK;
+    CHECK(ok && in_flight(l) == 32, "%s: 32 in flight", at);
+    CHECK(spin(l, &w[15].calls, 1, 3000), "%s: written", at);
+    for (got = 0, i = 0; i < 16; i++) { /* a read may take less or more than one write's */
+        if (!spin(l, &rd[i].calls, 1, got < 1600 ? 3000 : 0)) break;
+        ok &= !rd[i].status && !memcmp(in + i * 100, big + got, rd[i].n) && (!i || rd[i].order > rd[i - 1].order);
+        got += rd[i].n;
+    }
+    for (i = 0; i < 16; i++) ok &= w[i].calls == 1 && !w[i].status && w[i].n == 100 && (!i || w[i].order > w[i - 1].order);
+    CHECK(ok && got == 1600, "%s: 1600 bytes in order: %u", at, (unsigned)got);
+    /* 1 MiB in one write: done when all of it is taken */
+    memset(&w[0], 0, sizeof w[0]);
+    anet_loop_close(l, h[0], 0, 0), anet_loop_close(l, h[1], 0, 0);
+    while (in_flight(l)) anet_loop_run(l, 100);
+    CHECK(loop_pair(l, at, h) == ANET_OK, "%s: another pair", at);
+    CHECK(anet_loop_write(l, h[0], big, sizeof big, 0, on_io, &w[0]) == ANET_OK, "%s: 1 MiB", at);
+    for (got = 0; got < sizeof big; got += r.n) {
+        memset(&r, 0, sizeof r);
+        if (anet_loop_read(l, h[1], in + got, sizeof big - got, 0, on_io, &r) || !spin(l, &r.calls, 1, 5000) || r.status) break;
+    }
+    CHECK(got == sizeof big && !memcmp(in, big, sizeof big) && spin(l, &w[0].calls, 1, 2000) && !w[0].status && w[0].n == sizeof big, "%s: 1 MiB there: %u", at, (unsigned)got);
+    /* nothing to write is written; the end of the stream */
+    memset(&w[0], 0, sizeof w[0]), memset(&r, 0, sizeof r);
+    CHECK(anet_loop_write(l, h[0], 0, 0, 0, on_io, &w[0]) == ANET_OK && !w[0].calls && spin(l, &w[0].calls, 1, 1000) && !w[0].status && !w[0].n, "%s: an empty write", at);
+    memset(w, 0, 3 * sizeof *w); /* one between two others: in its turn */
+    anet_loop_write(l, h[0], "a", 1, 0, on_io, &w[0]), anet_loop_write(l, h[0], 0, 0, 0, on_io, &w[1]), anet_loop_write(l, h[0], "b", 1, 0, on_io, &w[2]);
+    CHECK(spin(l, &w[2].calls, 1, 1000) && w[0].order < w[1].order && w[1].order < w[2].order && !w[1].status && !w[1].n && w[2].n == 1, "%s: an empty write in between", at);
+    for (got = 0; got < 2; got += r.n) {
+        memset(&r, 0, sizeof r);
+        if (anet_loop_read(l, h[1], in + got, 2 - got, 0, on_io, &r) || !spin(l, &r.calls, 1, 1000) || r.status) break;
+    }
+    CHECK(got == 2 && !memcmp(in, "ab", 2), "%s: what was around it", at);
+    memset(&r, 0, sizeof r);
+    CHECK(anet_loop_read(l, h[1], in, 10, &op, on_io, &r) == ANET_OK && anet_tcp_shutdown(anet_loop_sock(l, h[0])) == ANET_OK, "%s: FIN", at);
+    CHECK(spin(l, &r.calls, 1, 3000) && r.status == ANET_CLOSED && !r.n && r.id == op, "%s: the end of the stream", at);
+    memset(&r, 0, sizeof r), memset(&w[0], 0, sizeof w[0]);
+    CHECK(anet_loop_read(l, h[0], in, 10, 0, on_io, &r) == ANET_OK && anet_loop_write(l, h[1], "half", 4, 0, on_io, &w[0]) == ANET_OK && spin(l, &r.calls, 1, 3000) && r.n == 4 &&
+              !memcmp(in, "half", 4),
+          "%s: the other direction still goes", at);
+    /* the peer is gone in the middle of a large write: it fails, once */
+    memset(&w[1], 0, sizeof w[1]);
+    CHECK(anet_loop_close(l, h[0], 0, 0) == ANET_OK, "%s: gone", at);
+    for (k = 0, i = 0; i < 50 && !w[1].status; i++) {
+        w[1].calls = 0;
+        if (anet_loop_write(l, h[1], big, sizeof big, 0, on_io, &w[1]) != ANET_OK || !spin(l, &w[1].calls, 1, 5000)) break;
+        k++;
+    }
+    CHECK(w[1].calls == 1 && w[1].status == ANET_ERR_IO && w[1].n < sizeof big, "%s: a write to nobody: %d after %u", at, w[1].status, (unsigned)k);
+    /* a port nobody listens on */
+    memset(&r, 0, sizeof r), memset(&w[2], 0, sizeof w[2]);
+    CHECK(listen_on(l, at, &lh, &b) == ANET_OK && anet_loop_close(l, lh, on_shut, &w[2]) == ANET_OK && spin(l, &w[2].calls, 1, 2000), "%s: a closed port", at);
+    CHECK(anet_tcp_open(&s, b.family) == ANET_OK && anet_loop_attach(l, s, &x) == ANET_OK && anet_loop_connect(l, x, &b, 0, on_conn, &r) == ANET_OK, "%s: connecting to it", at);
+    CHECK(spin(l, &r.calls, 1, 8000) && r.status < 0, "%s: refused: %d", at, r.status);
+    CHECK(anet_loop_connect(l, x, &b, 0, on_conn, &r) == ANET_ERR_STATE && anet_loop_read(l, x, in, 1, 0, on_io, &r) == ANET_ERR_STATE, "%s: a socket for one try", at);
+    anet_loop_free(l);
+}
+
+static void test_loop_udp(const char *at) {
+    static uint8_t in[64][1500], bigd[60000];
+    static lrec tx[64], rx[64];
+    anet_loop *l = loop_new();
+    anet_sock *u[2] = {0, 0};
+    anet_loop_handle h[2];
+    anet_addr a[2];
+    lrec r;
+    int i, j, ok = 1, seen[64];
+    if (!l) return;
+    for (i = 0; i < 2; i++) {
+        anet_addr_parse(&a[i], at, 0);
+        if (anet_udp_open(&u[i], a[i].family) || anet_udp_bind(u[i], &a[i])) {
+            CHECK(at[0] == '[', "%s: UDP", at);
+            anet_udp_close(u[0]), anet_udp_close(u[1]), anet_loop_free(l);
+            return;
+        }
+        anet_sock_local(u[i], &a[i]);
+        CHECK(anet_loop_attach(l, u[i], &h[i]) == ANET_OK, "%s: attached", at);
+    }
+    memset(tx, 0, sizeof tx), memset(rx, 0, sizeof rx), memset(seen, 0, sizeof seen);
+    for (i = 0; i < 64; i++) ok &= anet_loop_recvfrom(l, h[1], in[i], sizeof in[i], 0, on_dgram, &rx[i]) == ANET_OK;
+    for (i = 0; i < 64; i++) {
+        ok &= anet_loop_sendto(l, h[0], big + i, 200 + (size_t)i * 20, &a[1], 0, on_io, &tx[i]) == ANET_OK;
+    }
+    CHECK(ok, "%s: 128 datagram operations", at);
+    for (i = 0; i < 64; i++) spin(l, &rx[i].calls, 1, 3000), spin(l, &tx[i].calls, 1, 3000);
+    for (i = 0; i < 64; i++) {
+        ok &= rx[i].calls == 1 && !rx[i].status && rx[i].peer.port == a[0].port && rx[i].peer.family == a[0].family && tx[i].calls == 1 && !tx[i].status && tx[i].n == 200 + (size_t)i * 20;
+        j = (int)(rx[i].n - 200) / 20;
+        if (rx[i].n >= 200 && j < 64 && !memcmp(in[i], big + j, rx[i].n)) seen[j]++;
+    }
+    for (i = 0; i < 64; i++) ok &= seen[i] == 1;
+    CHECK(ok, "%s: 64 datagrams, each whole and once", at);
+    /* larger than one frame, longer than the buffer, empty */
+    memset(&r, 0, sizeof r), memset(&tx[0], 0, sizeof tx[0]);
+    CHECK(anet_loop_sendto(l, h[0], big, sizeof bigd, &a[1], 0, on_io, &tx[0]) == ANET_OK && spin(l, &tx[0].calls, 1, 3000), "%s: 60000 bytes sent", at);
+    if (!tx[0].status) /* macOS: 9216 at most */
+        CHECK(anet_loop_recvfrom(l, h[1], bigd, sizeof bigd, 0, on_dgram, &r) == ANET_OK && spin(l, &r.calls, 1, 3000) && !r.status && r.n == sizeof bigd && !memcmp(bigd, big, sizeof bigd),
+              "%s: 60000 bytes in one datagram", at);
+    memset(&r, 0, sizeof r);
+    CHECK(anet_loop_recvfrom(l, h[0], bigd, 10, 0, on_dgram, &r) == ANET_OK && anet_loop_sendto(l, h[1], "0123456789abc", 13, &a[0], 0, on_io, &tx[1]) == ANET_OK && spin(l, &r.calls, 1, 3000) &&
+              r.status == ANET_ERR_LIMIT && r.n == 10 && !memcmp(bigd, "0123456789", 10) && r.peer.port == a[1].port,
+          "%s: cut to the buffer: %d, %u bytes", at, r.status, (unsigned)r.n);
+    memset(&r, 0, sizeof r);
+    CHECK(anet_loop_recvfrom(l, h[0], bigd, 10, 0, on_dgram, &r) == ANET_OK && anet_loop_sendto(l, h[1], 0, 0, &a[0], 0, on_io, &tx[2]) == ANET_OK && spin(l, &r.calls, 1, 3000) && !r.status && !r.n,
+          "%s: an empty datagram", at);
+    /* one to a closed port does not break the socket */
+    {
+        anet_sock *g = 0;
+        anet_addr dead;
+        anet_addr_parse(&dead, at, 0);
+        anet_udp_open(&g, dead.family), anet_udp_bind(g, &dead), anet_sock_local(g, &dead), anet_udp_close(g);
+        memset(&r, 0, sizeof r);
+        anet_loop_sendto(l, h[0], "x", 1, &dead, 0, on_io, &tx[3]);
+        for (i = 0; i < 3; i++) anet_loop_run(l, 10);
+        CHECK(anet_loop_recvfrom(l, h[0], bigd, 10, 0, on_dgram, &r) == ANET_OK && anet_loop_run(l, 20) >= 0 && anet_loop_sendto(l, h[1], "ok", 2, &a[0], 0, on_io, &tx[4]) == ANET_OK &&
+                  spin(l, &r.calls, 1, 3000) && !r.status && r.n == 2,
+              "%s: still receives after a datagram to nobody: %d", at, r.status);
+    }
+    anet_loop_free(l);
+}
+
+static void ipc_name(char *out, size_t cap, const char *what) {
+#if defined(_WIN32)
+    snprintf(out, cap, "acuens-net-%s-%u", what, (unsigned)(anet_now_ms() & 0xffffff));
+#else
+    snprintf(out, cap, "%.80s/%s.sock", work, what); /* within sun_path */
+#endif
+}
+
+static void test_loop_ipc(void) {
+    static uint8_t in[300000];
+    anet_loop *l = loop_new(), *l2 = loop_new();
+    anet_sock *ls = 0, *c[3] = {0, 0, 0}, *left = 0;
+    anet_loop_handle lh = 0, h[3], sh[3], x;
+    lrec ac, r, w, k;
+    char name[200], buf[64];
+    size_t got, n;
+    int i;
+    if (!l || !l2) return;
+    ipc_name(name, sizeof name, "loop");
+    CHECK(anet_ipc_listen(&ls, name) == ANET_OK && anet_loop_attach(l, ls, &lh) == ANET_OK, "IPC: a listener in the loop");
+    CHECK(anet_ipc_accept(ls, &left, 0) == ANET_ERR_STATE, "IPC: the direct accept refused");
+    for (i = 0; i < 3; i++) {
+        memset(&ac, 0, sizeof ac);
+        CHECK(anet_loop_accept(l, lh, 0, on_accept, &ac) == ANET_OK && anet_loop_run(l, 0) == 0, "IPC: accept %d waits", i);
+        CHECK(anet_ipc_connect(&c[i], name, 2000) == ANET_OK && spin(l, &ac.calls, 1, 3000) && !ac.status && ac.client, "IPC: client %d", i);
+        CHECK(ac.client && anet_loop_attach(l, ac.client, &sh[i]) == ANET_OK && anet_loop_attach(l, c[i], &h[i]) == ANET_OK, "IPC: both ends in the loop");
+    }
+    for (i = 0; i < 3; i++) { /* more than a pipe holds, there and back */
+        memset(&w, 0, sizeof w);
+        CHECK(anet_loop_write(l, i & 1 ? sh[i] : h[i], big, sizeof in, 0, on_io, &w) == ANET_OK, "IPC: 300000 bytes");
+        for (got = 0; got < sizeof in; got += r.n) {
+            memset(&r, 0, sizeof r);
+            if (anet_loop_read(l, i & 1 ? h[i] : sh[i], in + got, sizeof in - got, 0, on_io, &r) || !spin(l, &r.calls, 1, 5000) || r.status) break;
+        }
+        CHECK(got == sizeof in && !memcmp(in, big, sizeof in) && spin(l, &w.calls, 1, 2000) && !w.status && w.n == sizeof in, "IPC: 300000 bytes there: %u", (unsigned)got);
+    }
+    memset(&r, 0, sizeof r);
+    CHECK(anet_loop_read(l, sh[0], in, 10, 0, on_io, &r) == ANET_OK && anet_loop_close(l, h[0], 0, 0) == ANET_OK && spin(l, &r.calls, 1, 3000) && r.status == ANET_CLOSED, "IPC: the end: %d", r.status);
+    memset(&r, 0, sizeof r);
+    CHECK(anet_loop_read(l, sh[1], in, 10, 0, on_io, &r) == ANET_OK && anet_loop_close(l, sh[1], on_shut, &w) == ANET_OK && spin(l, &r.calls, 1, 3000) && r.status == ANET_CLOSED, "IPC: closed under a read");
+    /* two accepts at once; one of the two is used without the loop, one goes at once */
+    memset(&ac, 0, sizeof ac), memset(&k, 0, sizeof k);
+    CHECK(anet_loop_accept(l, lh, 0, on_accept, &ac) == ANET_OK && anet_loop_accept(l, lh, 0, on_accept, &k) == ANET_OK, "IPC: two accepts");
+    c[0] = c[1] = 0;
+    CHECK(anet_ipc_connect(&c[0], name, 2000) == ANET_OK && spin(l, &ac.calls, 1, 3000) && !ac.status, "IPC: the first");
+    CHECK(anet_ipc_connect(&c[1], name, 2000) == ANET_OK && spin(l, &k.calls, 1, 3000) && !k.status, "IPC: the second");
+    if (ac.client && k.client) {
+        CHECK(anet_ipc_write(c[0], "direct", 6, &n, 1000) == ANET_OK && anet_ipc_read(ac.client, buf, sizeof buf, &n, 1000) == ANET_OK && n == 6 && !memcmp(buf, "direct", 6), "IPC: read without the loop");
+        CHECK(anet_ipc_write(ac.client, "back", 4, &n, 1000) == ANET_OK && anet_ipc_read(c[0], buf, sizeof buf, &n, 1000) == ANET_OK && n == 4, "IPC: written without the loop");
+        CHECK(anet_ipc_read(ac.client, buf, sizeof buf, &n, 30) == ANET_ERR_TIMEOUT && anet_loop_run(l, 10) == 0, "IPC: and the loop hears nothing of it");
+        i = anet_loop_attach(l2, ac.client, &x);
+#if defined(_WIN32)
+        CHECK(i == ANET_ERR_STATE, "IPC: an accepted pipe belongs to its loop: %d", i);
+        CHECK(anet_ipc_read(ac.client, buf, sizeof buf, &n, 0) == ANET_WANT_READ, "IPC: and still works");
+        anet_ipc_close(ac.client);
+#else
+        CHECK(i == ANET_OK, "IPC: into another loop: %d", i);
+#endif
+        anet_ipc_close(k.client);
+    }
+    anet_ipc_close(c[0]), anet_ipc_close(c[1]);
+    memset(&ac, 0, sizeof ac);
+    CHECK(anet_loop_accept(l, lh, 0, on_accept, &ac) == ANET_OK && anet_loop_close(l, lh, on_shut, &w) == ANET_OK && spin(l, &ac.calls, 1, 3000) && ac.status == ANET_CLOSED && !ac.client, "IPC: an accept closed");
+    anet_loop_free(l), anet_loop_free(l2);
+    c[0] = 0;
+    CHECK(anet_ipc_connect(&c[0], name, 200) != ANET_OK, "IPC: nobody listens any more");
+    anet_ipc_close(c[0]);
+}
+
+/* a server and its clients in one loop: every client sends its own bytes in pieces, they come back, both sides check */
+#define MESH 300
+#define MESH_LEN 5000
+#define MESH_ROUNDS 6
+typedef struct mesh mesh;
+typedef struct mend { /* one end of a connection */
+    mesh *m;
+    anet_loop_handle h;
+    uint8_t buf[MESH_LEN];
+    size_t got;
+    int id, rounds;
+} mend;
+struct mesh {
+    mend cl[MESH], sv[MESH];
+    anet_loop_handle lh;
+    int nsv, connected, done, closed, bad;
+};
+
+static void mesh_closed(anet_loop *l, anet_loop_handle h, void *u) { (void)l, (void)h, ((mend *)u)->m->closed++; }
+static void mesh_read(anet_loop *l, mend *e);
+static const uint8_t *mesh_bytes(int id, int round) { return big + (id * 977 + round * 31) % 900000; }
+
+static void mesh_wrote(anet_loop *l, anet_loop_op op, int status, size_t n, void *u) {
+    mend *e = (mend *)u;
+    (void)op;
+    if (status || n != MESH_LEN) e->m->bad++;
+    e->got = 0;
+    mesh_read(l, e);
+}
+
+static void mesh_send(anet_loop *l, mend *e) {
+    if (anet_loop_write(l, e->h, e >= e->m->sv && e < e->m->sv + MESH ? e->buf : mesh_bytes(e->id, e->rounds), MESH_LEN, 0, mesh_wrote, e)) e->m->bad++;
+}
+
+static void mesh_got(anet_loop *l, anet_loop_op op, int status, size_t n, void *u) {
+    mend *e = (mend *)u;
+    mesh *m = e->m;
+    int server = e >= m->sv && e < m->sv + MESH;
+    (void)op;
+    if (server && status == ANET_CLOSED) {
+        anet_loop_close(l, e->h, mesh_closed, e);
+        return;
+    }
+    if (status) {
+        m->bad++;
+        return;
+    }
+    if ((e->got += n) < MESH_LEN) {
+        mesh_read(l, e);
+        return;
+    }
+    if (server) {
+        mesh_send(l, e);
+        return;
+    }
+    if (memcmp(e->buf, mesh_bytes(e->id, e->rounds), MESH_LEN)) m->bad++;
+    if (++e->rounds < MESH_ROUNDS) mesh_send(l, e);
+    else if (++m->done == MESH) { /* all of them were connected all the time; now they go */
+        int i;
+        anet_loop_stats st;
+        anet_loop_stats_get(l, &st);
+        if (st.handles != 2 * MESH + 1) m->bad++;
+        for (i = 0; i < MESH; i++) anet_loop_close(l, m->cl[i].h, mesh_closed, &m->cl[i]);
+    }
+}
+
+static void mesh_read(anet_loop *l, mend *e) {
+    if (anet_loop_read(l, e->h, e->buf + e->got, MESH_LEN - e->got, 0, mesh_got, e)) e->m->bad++;
+}
+
+static void mesh_accept(anet_loop *l, anet_loop_op op, int status, anet_sock *c, const anet_addr *peer, void *u) {
+    mesh *m = (mesh *)u;
+    mend *e = &m->sv[m->nsv];
+    (void)op, (void)peer;
+    if (status) {
+        m->bad += status != ANET_CLOSED;
+        return;
+    }
+    e->m = m, e->id = m->nsv++;
+    if (anet_loop_attach(l, c, &e->h)) m->bad++;
+    else mesh_read(l, e);
+    if (m->nsv < MESH && anet_loop_accept(l, m->lh, 0, mesh_accept, m)) m->bad++;
+}
+
+static void mesh_connected(anet_loop *l, anet_loop_op op, int status, void *u) {
+    mend *e = (mend *)u;
+    (void)op;
+    if (status) e->m->bad++;
+    else e->m->connected++, mesh_send(l, e);
+}
+
+static void test_loop_many(void) {
+    static mesh m;
+    anet_loop *l = loop_new();
+    anet_loop_stats st;
+    anet_addr a;
+    uint64_t t0 = anet_now_ms();
+    int i, ok = 1;
+    if (!l) return;
+    memset(&m, 0, sizeof m);
+    CHECK(listen_on(l, "127.0.0.1:0", &m.lh, &a) == ANET_OK && anet_loop_accept(l, m.lh, 0, mesh_accept, &m) == ANET_OK, "a listener for %d", MESH);
+    for (i = 0; i < MESH; i++) {
+        mend *e = &m.cl[i];
+        anet_sock *s = 0;
+        e->m = &m, e->id = i;
+        ok &= anet_tcp_open(&s, ANET_AF_INET) == ANET_OK && anet_loop_attach(l, s, &e->h) == ANET_OK && anet_loop_connect(l, e->h, &a, 0, mesh_connected, e) == ANET_OK;
+    }
+    CHECK(ok, "%d clients", MESH);
+    CHECK(spin(l, &m.closed, 2 * MESH, 60000), "%d connections at once: %d accepted, %d connected, %d done, %d ends closed", MESH, m.nsv, m.connected, m.done, m.closed);
+    anet_loop_stats_get(l, &st);
+    CHECK(!m.bad && m.done == MESH && !st.in_flight_ops && st.handles == 1, "every byte right both ways: %d wrong", m.bad);
+    if (anet_now_ms() - t0 > 20000) printf("  %d connections took %u ms\n", MESH, (unsigned)(anet_now_ms() - t0));
+    anet_loop_free(l);
+}
+
+static void test_loop_cancel(void) {
+    static uint8_t in[32][64];
+    static lrec r[64], w;
+    anet_loop *l = loop_new();
+    anet_loop_handle h[2], lh, c[8];
+    anet_loop_op op[64], one;
+    anet_sock *s = 0;
+    anet_addr a;
+    lrec ac, x;
+    int i, n, ok;
+    if (!l) return;
+    /* one of each kind that waits */
+    memset(&ac, 0, sizeof ac), memset(r, 0, sizeof r), memset(&w, 0, sizeof w), memset(&x, 0, sizeof x);
+    CHECK(listen_on(l, "127.0.0.1:0", &lh, &a) == ANET_OK && anet_loop_accept(l, lh, &one, on_accept, &ac) == ANET_OK, "an accept waits");
+    CHECK(anet_loop_run(l, 20) == 0 && anet_loop_cancel(l, one) == ANET_OK && anet_loop_cancel(l, one) == ANET_OK && !ac.calls, "cancelled, twice");
+    CHECK(spin(l, &ac.calls, 1, 3000) && ac.status == ANET_CLOSED && !ac.client && ac.id == one && anet_loop_cancel(l, one) == ANET_CLOSED, "an accept cancelled");
+    CHECK(loop_pair(l, "127.0.0.1:0", h) == ANET_OK, "a pair");
+    /* reads: the one at work, one behind it; the third gets the bytes */
+    for (i = 0; i < 3; i++) anet_loop_read(l, h[1], in[i], 64, &op[i], on_io, &r[i]);
+    anet_loop_run(l, 10);
+    CHECK(anet_loop_cancel(l, op[1]) == ANET_OK && anet_loop_cancel(l, op[0]) == ANET_OK, "two of three reads cancelled");
+    CHECK(spin(l, &r[0].calls, 1, 3000) && spin(l, &r[1].calls, 1, 3000) && r[0].status == ANET_CLOSED && r[1].status == ANET_CLOSED && !r[2].calls, "called back");
+    anet_loop_write(l, h[0], "third", 5, 0, on_io, &w);
+    CHECK(spin(l, &r[2].calls, 1, 3000) && !r[2].status && r[2].n == 5 && !memcmp(in[2], "third", 5), "the third read has the bytes: %d", r[2].status);
+    /* a write nobody reads */
+    memset(&w, 0, sizeof w);
+    for (i = 0; i < 40; i++) memset(&r[i], 0, sizeof r[i]), anet_loop_write(l, h[0], big, sizeof big, &op[i], on_io, &r[i]);
+    for (i = 0; i < 5; i++) anet_loop_run(l, 20);
+    for (i = 0; i < 40; i++) anet_loop_cancel(l, op[i]);
+    for (ok = 1, n = 0, i = 0; i < 40; i++) ok &= spin(l, &r[i].calls, 1, 5000) && r[i].calls == 1 && r[i].n <= sizeof big, n += r[i].status == ANET_CLOSED;
+    CHECK(ok && n > 0 && !in_flight(l), "40 MiB of writes cancelled: %d of 40", n);
+    /* connects that wait for room in the backlog */
+    {
+        anet_sock *full = 0;
+        anet_addr_parse(&a, "127.0.0.1:0", 0);
+        anet_tcp_listen(&full, &a, 1), anet_sock_local(full, &a);
+        memset(r, 0, sizeof r);
+        for (ok = 1, i = 0; i < 8; i++)
+            ok &= anet_tcp_open(&s, ANET_AF_INET) == ANET_OK && anet_loop_attach(l, s, &c[i]) == ANET_OK && anet_loop_connect(l, c[i], &a, &op[i], on_conn, &r[i]) == ANET_OK;
+        for (i = 0; i < 8; i++) anet_loop_cancel(l, op[i]);
+        for (i = 0; i < 8; i++) ok &= spin(l, &r[i].calls, 1, 5000) && r[i].calls == 1 && r[i].status == ANET_CLOSED;
+        CHECK(ok, "8 connects cancelled");
+        for (i = 0; i < 8; i++) anet_loop_close(l, c[i], 0, 0);
+        anet_sock_close(full);
+    }
+    /* closed with 32 in flight: every one called back once, before on_close */
+    CHECK(loop_pair(l, "127.0.0.1:0", h) == ANET_OK, "a pair");
+    memset(r, 0, sizeof r), memset(&x, 0, sizeof x);
+    for (ok = 1, i = 0; i < 32; i++) ok &= anet_loop_read(l, h[1], in[i], 64, 0, on_io, &r[i]) == ANET_OK;
+    anet_loop_run(l, 10);
+    CHECK(ok && anet_loop_close(l, h[1], on_shut, &x) == ANET_OK && spin(l, &x.calls, 1, 5000), "closed with 32 reads in flight");
+    for (i = 0; i < 32; i++) ok &= r[i].calls == 1 && r[i].status == ANET_CLOSED && r[i].order < x.order;
+    CHECK(ok, "32 callbacks, then on_close");
+    /* the loop freed with 32 in flight, writes and reads, an accept, a datagram, a timer */
+    CHECK(loop_pair(l, "127.0.0.1:0", h) == ANET_OK, "a pair");
+    memset(r, 0, sizeof r), memset(&ac, 0, sizeof ac), memset(&x, 0, sizeof x), memset(&w, 0, sizeof w);
+    for (i = 0; i < 32; i++) i & 1 ? anet_loop_read(l, h[1], in[i], 64, 0, on_io, &r[i]) : anet_loop_write(l, h[0], big, 200000, 0, on_io, &r[i]);
+    anet_loop_read(l, h[0], in[0], 64, 0, on_io, &r[32]);
+    anet_loop_accept(l, lh, 0, on_accept, &ac);
+    anet_udp_open(&s, ANET_AF_INET), anet_loop_attach(l, s, &c[0]), anet_loop_recvfrom(l, c[0], in[1], 64, 0, on_dgram, &w);
+    anet_loop_close(l, c[0], on_shut, &x);
+    anet_timer_add(l, 0, 1, 1, on_tick, &r[60]);
+    anet_loop_run(l, 0);
+    anet_loop_free(l);
+    for (ok = 1, i = 0; i < 33; i++) ok &= r[i].calls == 1 || (r[i].calls == 1 && r[i].status == ANET_OK);
+    CHECK(ok && ac.calls == 1 && ac.status == ANET_CLOSED && w.calls == 1 && x.calls == 1, "the loop freed with 36 in flight: each called back once");
+}
+
+/* what callbacks may do */
+typedef struct reent {
+    anet_loop_handle h[2], more[100];
+    anet_timer_id t[3];
+    anet_loop *sub;
+    uint8_t b[2][32];
+    int calls, closed, nested, added, status[2], mode;
+    lrec w[100];
+} reent;
+
+static void re_closed(anet_loop *l, anet_loop_handle h, void *u) { (void)l, (void)h, ((reent *)u)->closed++; }
+
+static void re_read(anet_loop *l, anet_loop_op op, int status, size_t n, void *u) {
+    reent *x = (reent *)u;
+    int i;
+    (void)op, (void)n;
+    if (x->calls < 2) x->status[x->calls] = status;
+    x->calls++;
+    x->nested = anet_loop_run(l, 0);
+    if (status) return;
+    switch (x->mode) {
+    case 0: /* closes its own handle, and starts on it */
+        anet_loop_close(l, x->h[1], re_closed, x);
+        if (anet_loop_read(l, x->h[1], x->b[0], 32, 0, re_read, x) != ANET_ERR_STATE) x->calls += 100;
+        break;
+    case 1: /* the other one's, whose bytes are there already, too */
+        anet_loop_close(l, x->h[0], re_closed, x), anet_loop_close(l, x->h[1], re_closed, x);
+        break;
+    case 2: /* 100 more handles: every table grows below this callback */
+        for (i = 0; i < 100; i++) {
+            anet_sock *s = 0;
+            if (anet_udp_open(&s, ANET_AF_INET) || anet_loop_attach(l, s, &x->more[i])) break;
+            if (anet_loop_recvfrom(l, x->more[i], x->b[1], 32, 0, on_dgram, &x->w[i])) break;
+            x->added++;
+        }
+        anet_loop_close(l, x->h[1], re_closed, x);
+        break;
+    case 3: anet_loop_stop(l); break;
+    default: anet_loop_free(l); break;
+    }
+}
+
+static void re_timer(anet_loop *l, anet_timer_id id, void *u) {
+    reent *x = (reent *)u;
+    x->calls++;
+    if (id != x->t[0]) return;
+    anet_timer_cancel(l, x->t[0]), anet_timer_cancel(l, x->t[1]); /* itself (repeating) and the next one due now */
+    anet_timer_add(l, &x->t[2], 0, 0, re_timer, x);
+}
+
+static void test_loop_callbacks(void) {
+    static reent x;
+    anet_loop_handle h[2], old;
+    anet_loop_op op, op2;
+    lrec r, r2;
+    char b[16];
+    int mode, i, ok;
+    for (mode = 0; mode < 5; mode++) {
+        anet_loop *l = loop_new();
+        if (!l) return;
+        memset(&x, 0, sizeof x), memset(&r, 0, sizeof r);
+        x.mode = mode;
+        CHECK(loop_pair(l, "127.0.0.1:0", x.h) == ANET_OK, "a pair");
+        CHECK(anet_loop_read(l, x.h[1], x.b[1], 32, 0, re_read, &x) == ANET_OK && anet_loop_read(l, x.h[0], x.b[0], 32, 0, re_read, &x) == ANET_OK &&
+                  anet_loop_write(l, x.h[0], "to 1", 4, 0, on_io, &r) == ANET_OK,
+              "reads on both ends");
+        if (mode == 1) anet_loop_write(l, x.h[1], "to 0", 4, 0, on_io, &r);
+        switch (mode) {
+        case 0:
+            CHECK(spin(l, &x.closed, 1, 3000) && x.calls >= 1 && x.calls < 100 && !x.status[0], "a callback closes its own handle");
+            break;
+        case 1:
+            CHECK(spin(l, &x.closed, 2, 3000) && x.calls == 2 && !x.status[0] && x.status[1] == ANET_CLOSED, "a callback closes the other handle: %d calls, then %d", x.calls, x.status[1]);
+            break;
+        case 2:
+            CHECK(spin(l, &x.closed, 1, 3000) && x.added == 100 && in_flight(l) >= 100, "100 handles added by a callback");
+            for (ok = 1, i = 0; i < 100; i++) ok &= anet_loop_sock(l, x.more[i]) != 0;
+            CHECK(ok, "all of them there");
+            break;
+        case 3:
+            for (i = 0; i < 100 && (ok = anet_loop_run(l, 100)) != ANET_CLOSED; i++) {}
+            CHECK(x.calls >= 1 && ok == ANET_CLOSED && anet_loop_run(l, 100) == ANET_CLOSED, "stopped by a callback, for good");
+            break;
+        default:
+            for (i = 0; i < 100 && (ok = anet_loop_run(l, 100)) != ANET_CLOSED; i++) {}
+            CHECK(x.calls == 2 && ok == ANET_CLOSED, "freed by a callback: the other read called back too (%d)", x.calls);
+            l = 0;
+            break;
+        }
+        CHECK(x.nested == ANET_ERR_STATE, "no turn in a turn: %d", x.nested);
+        anet_loop_free(l);
+    }
+    {
+        anet_loop *l = loop_new();
+        if (!l) return;
+        memset(&x, 0, sizeof x);
+        anet_timer_add(l, &x.t[0], 5, 5, re_timer, &x), anet_timer_add(l, &x.t[1], 5, 0, re_timer, &x);
+        anet_sleep_ms(8);
+        CHECK(anet_loop_run(l, 1000) == 1 && x.calls == 1 && anet_loop_run(l, 1000) == 1 && x.calls == 2 && anet_loop_run(l, 20) == 0, "a timer cancels itself and its sibling: %d", x.calls);
+        /* old ids: the slot is used again, the id is not */
+        CHECK(loop_pair(l, "127.0.0.1:0", h) == ANET_OK, "a pair");
+        memset(&r, 0, sizeof r), memset(&r2, 0, sizeof r2);
+        anet_loop_read(l, h[1], b, 16, &op, on_io, &r), anet_loop_cancel(l, op), spin(l, &r.calls, 1, 3000);
+        CHECK(anet_loop_read(l, h[1], b, 16, &op2, on_io, &r2) == ANET_OK && op2 != op && (uint32_t)op2 == (uint32_t)op, "the slot again, another id");
+        CHECK(anet_loop_cancel(l, op) == ANET_CLOSED && anet_loop_run(l, 20) == 0 && !r2.calls, "the old id cancels nothing");
+        CHECK(anet_loop_cancel(l, h[1]) == ANET_CLOSED && anet_timer_cancel(l, op2) == ANET_CLOSED && anet_loop_close(l, op2, 0, 0) == ANET_CLOSED, "an id of another kind neither");
+        old = h[0];
+        memset(&r, 0, sizeof r);
+        anet_loop_close(l, h[0], on_shut, &r), spin(l, &r.calls, 1, 3000);
+        for (i = 0; i < 4; i++) CHECK(loop_pair(l, "127.0.0.1:0", h) == ANET_OK && h[0] != old && h[1] != old, "a pair");
+        CHECK(anet_loop_close(l, old, on_shut, &r) == ANET_CLOSED && !anet_loop_sock(l, old) && anet_loop_read(l, old, b, 16, 0, on_io, &r) == ANET_ERR_STATE && r.calls == 1, "nor an old handle");
+        anet_loop_free(l);
+    }
+}
+
+/* random operations on a few dozen sockets, with buffers that live exactly as long as their operation: a callback
+   too many, too few or too late shows as a double free, a leak or a use after free (ASan) */
+typedef struct storm {
+    anet_loop *l;
+    anet_loop_handle h[48], lh;
+    anet_loop_op last[64];
+    anet_timer_id tm[16];
+    anet_addr at, udp;
+    int n, started, called, closing, closed, budget;
+} storm;
+typedef struct drop {
+    storm *s;
+    uint8_t b[700];
+} drop;
+
+static void storm_step(storm *s);
+static void storm_end(storm *s, drop *d) {
+    s->called++;
+    memset(d->b, 0xdd, sizeof d->b);
+    anet_free(d);
+    if (rnd() % 3 == 0) storm_step(s);
+}
+static void storm_io(anet_loop *l, anet_loop_op op, int st, size_t n, void *u) { (void)l, (void)op, (void)st, (void)n, storm_end(((drop *)u)->s, (drop *)u); }
+static void storm_conn(anet_loop *l, anet_loop_op op, int st, void *u) { (void)l, (void)op, (void)st, storm_end(((drop *)u)->s, (drop *)u); }
+static void storm_dg(anet_loop *l, anet_loop_op op, int st, size_t n, const anet_addr *a, void *u) { (void)l, (void)op, (void)st, (void)n, (void)a, storm_end(((drop *)u)->s, (drop *)u); }
+static void storm_shut(anet_loop *l, anet_loop_handle h, void *u) { (void)l, (void)h, ((storm *)u)->closed++; }
+static void storm_tick(anet_loop *l, anet_timer_id id, void *u) { (void)l, (void)id, storm_step((storm *)u); }
+static void storm_keep(storm *s, anet_sock *k) {
+    int i = (int)(rnd() % 48);
+    if (!k) return;
+    if (anet_loop_sock(s->l, s->h[i])) s->closing += anet_loop_close(s->l, s->h[i], storm_shut, s) == ANET_OK;
+    if (anet_loop_attach(s->l, k, &s->h[i])) anet_sock_close(k);
+}
+static void storm_accept(anet_loop *l, anet_loop_op op, int st, anet_sock *c, const anet_addr *a, void *u) {
+    (void)l, (void)op, (void)st, (void)a;
+    storm_keep(((drop *)u)->s, c);
+    storm_end(((drop *)u)->s, (drop *)u);
+}
+
+static void storm_step(storm *s) {
+    anet_loop_handle h = s->h[rnd() % 48];
+    anet_loop_op op = 0;
+    anet_sock *k = 0;
+    drop *d;
+    int rc = ANET_ERR_STATE;
+    uint32_t what = rnd() % 16;
+    if (s->budget <= 0) return;
+    s->budget--;
+    if (what == 0) {
+        s->closing += anet_loop_close(s->l, h, storm_shut, s) == ANET_OK;
+        return;
+    }
+    if (what == 1) {
+        anet_loop_cancel(s->l, s->last[rnd() % 64]);
+        return;
+    }
+    if (what == 2) {
+        int i = (int)(rnd() % 16);
+        anet_timer_cancel(s->l, s->tm[i]);
+        anet_timer_add(s->l, &s->tm[i], rnd() % 3, rnd() % 4, storm_tick, s);
+        return;
+    }
+    if (what == 3) {
+        if (rnd() & 1) anet_udp_open(&k, ANET_AF_INET);
+        else anet_tcp_open(&k, ANET_AF_INET);
+        storm_keep(s, k);
+        return;
+    }
+    if (!(d = (drop *)anet_alloc(sizeof *d))) return;
+    d->s = s;
+    if (what == 4) rc = anet_loop_accept(s->l, s->lh, &op, storm_accept, d);
+    else if (what < 7) rc = anet_loop_connect(s->l, h, &s->at, &op, storm_conn, d);
+    else if (what < 10) rc = anet_loop_read(s->l, h, d->b, sizeof d->b, &op, storm_io, d);
+    else if (what < 13) rc = anet_loop_write(s->l, h, memset(d->b, (int)what, sizeof d->b), sizeof d->b, &op, storm_io, d);
+    else if (what < 15) rc = anet_loop_recvfrom(s->l, h, d->b, sizeof d->b, &op, storm_dg, d);
+    else rc = anet_loop_sendto(s->l, h, memset(d->b, 1, 100), 100, &s->udp, &op, storm_io, d);
+    if (rc) anet_free(d);
+    else s->started++, s->last[rnd() % 64] = op;
+}
+
+static void test_loop_storm(int rounds) {
+    static storm s;
+    int k, total = 0;
+    for (k = 0; k < rounds; k++) {
+        anet_sock *u = 0;
+        memset(&s, 0, sizeof s);
+        if (!(s.l = loop_new())) return;
+        anet_addr_parse(&s.udp, "127.0.0.1:0", 0);
+        if (listen_on(s.l, "127.0.0.1:0", &s.lh, &s.at) || anet_udp_open(&u, ANET_AF_INET) || anet_udp_bind(u, &s.udp)) return;
+        anet_sock_local(u, &s.udp), anet_loop_attach(s.l, u, &s.h[0]);
+        s.budget = 3000;
+        while (s.budget > 0) {
+            int i;
+            for (i = 0; i < 20; i++) storm_step(&s);
+            anet_loop_run(s.l, 0);
+        }
+        anet_loop_run(s.l, 1);
+        anet_loop_free(s.l); /* with whatever is in flight */
+        CHECK(s.started == s.called && s.closing == s.closed, "a storm of operations: %d started, %d called back; %d closed, %d on_close", s.started, s.called, s.closing, s.closed);
+        total += s.started;
+    }
+    CHECK(total > rounds * 300, "the storms did something: %d", total);
+}
+
+typedef struct waker {
+    anet_loop *l;
+    int how, n;
+} waker;
+
+static void waker_main(void *p) {
+    waker *w = (waker *)p;
+    int i;
+    if (!w->how) anet_sleep_ms(60);
+    for (i = 0; i < w->n; i++) w->how == 2 ? anet_loop_stop(w->l) : (void)anet_loop_wake(w->l);
+}
+
+static void test_loop_threads(void) {
+    anet_loop *l = loop_new();
+    anet_thread *t[4] = {0, 0, 0, 0};
+    waker w[4];
+    lrec r;
+    uint64_t t0;
+    int i, k;
+    if (!l) return;
+    CHECK(anet_loop_wake(l) == ANET_OK && anet_loop_wake(l) == ANET_OK, "woken before it waits");
+    t0 = anet_now_ms();
+    CHECK(anet_loop_run(l, 5000) == 0 && anet_now_ms() - t0 < 2000 && anet_loop_run(l, 30) == 0, "the next turn returns at once, the one after waits");
+    w[0].l = l, w[0].how = 0, w[0].n = 1;
+    t0 = anet_now_ms();
+    anet_thread_start(&t[0], waker_main, &w[0]);
+    CHECK(anet_loop_run(l, 10000) == 0 && anet_now_ms() - t0 >= 40 && anet_now_ms() - t0 < 5000, "woken by a thread after %u ms", (unsigned)(anet_now_ms() - t0));
+    anet_thread_join(t[0]);
+    /* four threads wake it as fast as they can while timers run */
+    memset(&r, 0, sizeof r);
+    anet_timer_add(l, 0, 1, 1, on_tick, &r);
+    for (i = 0; i < 4; i++) w[i].l = l, w[i].how = 1, w[i].n = 20000, anet_thread_start(&t[i], waker_main, &w[i]);
+    CHECK(spin(l, &r.calls, 20, 10000), "20 beats in a storm of wake-ups");
+    for (i = 0; i < 4; i++) anet_thread_join(t[i]);
+    for (i = 0; i < 4; i++) w[i].how = 2, w[i].n = 5, anet_thread_start(&t[i], waker_main, &w[i]);
+    for (i = 0; i < 1000 && anet_loop_run(l, 1000) != ANET_CLOSED; i++) {}
+    for (k = 0; k < 4; k++) anet_thread_join(t[k]);
+    CHECK(i < 1000 && anet_loop_run(l, 1000) == ANET_CLOSED, "stopped by four threads");
+    anet_loop_free(l);
+}
+
+/* more at once than any ring or batch holds, and nothing lost of it */
+static void test_loop_flood(void) {
+    enum { N = 6000 };
+    static lrec one;
+    anet_loop_opts o;
+    anet_loop *l = 0;
+    anet_sock *u = 0;
+    anet_loop_handle h = 0;
+    anet_loop_stats st;
+    anet_addr a;
+    int i, ok = 1;
+    memset(&o, 0, sizeof o), memset(&one, 0, sizeof one);
+    o.ring_entries = 1;
+    CHECK(anet_loop_new(&l, &o) == ANET_OK, "a loop with a ring of one");
+    if (!l) return;
+    anet_addr_parse(&a, "127.0.0.1:0", 0);
+    CHECK(anet_udp_open(&u, ANET_AF_INET) == ANET_OK && anet_udp_bind(u, &a) == ANET_OK && anet_sock_local(u, &a) == ANET_OK && anet_loop_attach(l, u, &h) == ANET_OK, "a socket");
+    for (i = 0; i < N; i++) ok &= anet_loop_sendto(l, h, "flood", 5, &a, 0, on_io, &one) == ANET_OK;
+    CHECK(ok && in_flight(l) == N && !one.calls, "%d operations before the first turn", N);
+    CHECK(spin(l, &one.calls, N, 20000) && one.calls == N && !one.status, "each called back once: %d", one.calls);
+    anet_loop_stats_get(l, &st);
+    CHECK(st.completions == N && !st.in_flight_ops && st.ticks > 0, "counted: %llu", (unsigned long long)st.completions);
+    anet_loop_free(l);
+}
+
+typedef struct mover {
+    anet_loop *l;
+    anet_loop_handle h;
+    uint8_t *b;
+    lrec *r;
+    int rc;
+} mover;
+
+static void mover_main(void *p) {
+    mover *m = (mover *)p;
+    m->rc = anet_loop_read(m->l, m->h, m->b, 16, 0, on_io, m->r);
+    if (anet_loop_run(m->l, 10) < 0) m->rc = ANET_ERR_STATE;
+}
+
+/* a loop goes on in another thread: what the first one started does not end with it */
+static void test_loop_moves(void) {
+    anet_loop *l = loop_new();
+    anet_loop_handle h[2];
+    anet_thread *t = 0;
+    uint8_t b[16];
+    lrec r, w;
+    mover m;
+    if (!l) return;
+    memset(&r, 0, sizeof r), memset(&w, 0, sizeof w);
+    CHECK(loop_pair(l, "127.0.0.1:0", h) == ANET_OK, "a pair");
+    m.l = l, m.h = h[1], m.b = b, m.r = &r;
+    CHECK(anet_thread_start(&t, mover_main, &m) == ANET_OK, "a thread");
+    anet_thread_join(t);
+    CHECK(m.rc == ANET_OK && anet_loop_run(l, 20) == 0 && !r.calls, "its read still waits: %d", r.status);
+    CHECK(anet_loop_write(l, h[0], "moved", 5, 0, on_io, &w) == ANET_OK && spin(l, &r.calls, 1, 3000) && !r.status && r.n == 5 && !memcmp(b, "moved", 5), "and is done in this one: %d", r.status);
+    anet_loop_free(l);
+}
+
+/* ---- a server that is stopped while everybody talks to it */
+
+static int brief(void *ctx, const anet_server_req *rq, anet_server_resp *w) {
+    anet_server **quit = (anet_server **)ctx;
+    int rc = anet_server_respond(w, 200, 0, 0, "brief", 5);
+    if (!strcmp(rq->path, "/quit")) anet_server_stop(*quit);
+    return rc;
+}
+
+typedef struct caller {
+    anet_addr a;
+    int asked, answered;
+} caller;
+
+static void caller_main(void *p) {
+    caller *c = (caller *)p;
+    int i;
+    for (i = 0; i < 40; i++) {
+        anet_sock *s = 0;
+        char b[512];
+        size_t n = 0;
+        if (anet_tcp_connect(&s, &c->a, 200) != ANET_OK) break;
+        c->asked++;
+        if (anet_tcp_write(s, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 46, &n, 500) == ANET_OK && anet_tcp_read(s, b, sizeof b, &n, 500) == ANET_OK && n > 12 &&
+            !memcmp(b, "HTTP/1.1 200", 12))
+            c->answered++;
+        anet_tcp_close(s);
+    }
+}
+
+static void stopper_main(void *p) { anet_server_stop((anet_server *)p); }
+
+static void test_server_stop(int rounds) {
+    anet_server *s;
+    anet_server_opts o;
+    int k, i, answered = 0;
+    memset(&o, 0, sizeof o);
+    o.handler = brief, o.ctx = &s;
+    for (k = 0; k < rounds; k++) {
+        anet_thread *t[6];
+        caller c[3];
+        uint64_t t0;
+        s = 0;
+        CHECK(anet_server_new(&s, &o) == ANET_OK && anet_server_spawn(s) == ANET_OK, "a server");
+        if (!s) return;
+        CHECK(!loop_name || !strcmp(anet_server_backend(s), loop_name), "its loop is %s", anet_server_backend(s));
+        for (i = 0; i < 3; i++) memset(&c[i], 0, sizeof c[i]), anet_server_addr(s, &c[i].a), anet_thread_start(&t[i], caller_main, &c[i]);
+        anet_sleep_ms(k % 4 * 5);
+        (void)anet_server_served(s);
+        for (i = 3; i < 6; i++) anet_thread_start(&t[i], stopper_main, s);
+        for (i = 3; i < 6; i++) anet_thread_join(t[i]);
+        t0 = anet_now_ms();
+        anet_server_free(s);
+        CHECK(anet_now_ms() - t0 < 3000, "stopped and gone in %u ms", (unsigned)(anet_now_ms() - t0));
+        for (i = 0; i < 3; i++) anet_thread_join(t[i]), answered += c[i].answered;
+    }
+    CHECK(answered > 0, "answers before the end: %d", answered);
+    { /* stopped by its own handler: that answer still goes out */
+        anet_sock *c = 0;
+        anet_addr a;
+        char b[512];
+        size_t n = 0;
+        s = 0;
+        CHECK(anet_server_new(&s, &o) == ANET_OK && anet_server_addr(s, &a) == ANET_OK && anet_tcp_connect(&c, &a, 1000) == ANET_OK, "a server run by hand");
+        CHECK(anet_tcp_write(c, "GET /quit HTTP/1.1\r\nHost: x\r\n\r\n", 32, &n, 1000) == ANET_OK, "/quit");
+        for (i = 0; i < 100 && anet_server_run(s, 100) != ANET_CLOSED; i++) {}
+        CHECK(i < 100 && anet_server_run(s, 100) == ANET_CLOSED && anet_server_served(s) == 1, "stopped by its handler");
+        anet_server_free(s);
+        CHECK(anet_tcp_read(c, b, sizeof b, &n, 2000) == ANET_OK && n > 12 && !memcmp(b, "HTTP/1.1 200", 12), "the last answer is there");
+        anet_tcp_close(c);
+    }
+}
+
+static void test_loop(int storms) {
+    test_loop_timers();
+    test_loop_args();
+    test_loop_tcp("127.0.0.1:0");
+    test_loop_tcp("[::1]:0");
+    test_loop_udp("127.0.0.1:0");
+    test_loop_udp("[::1]:0");
+    test_loop_ipc();
+    test_loop_many();
+    test_loop_cancel();
+    test_loop_callbacks();
+    test_loop_storm(storms);
+    test_loop_threads();
+    test_loop_flood();
+    test_loop_moves();
+    test_server_stop(storms > 20 ? 40 : 8);
+}
+
 /* ------------------------------------------------------------------ DNS over the network */
 
 static void test_dns_net(void) {
@@ -2587,6 +3636,136 @@ static void test_client_keep_alive(void) {
 }
 
 /* raw requests to the server: smuggling shapes get 400 and the connection closes */
+/* ------------------------------------------------------------------ the server on its loop */
+
+/* a client's whole input up to the end, or until want bytes: how much came; the time between reads */
+static size_t drink(anet_sock *s, uint8_t *b, size_t cap, size_t want, size_t sip, int pause) {
+    size_t got = 0, n;
+    while (got < want && anet_sock_read(s, b + got, ANET_MIN(cap - got, sip), &n, 5000) == ANET_OK) {
+        got += n;
+        if (pause) anet_sleep_ms(pause);
+    }
+    return got;
+}
+
+static anet_ws *heard; /* the session of the last message */
+static int ws_keep(void *ctx, anet_ws *ws, int op, const uint8_t *d, size_t n) {
+    (void)ctx;
+    if (heard && heard != ws) anet_ws_send(heard, op, d, n); /* to the other one, from this one's callback */
+    heard = ws;
+    return ANET_OK;
+}
+
+static int ws_raw(anet_server *s, const anet_addr *a, anet_sock **c) { /* a WebSocket by hand; the server runs in this thread */
+    static const char up[] = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    char b[512];
+    size_t n;
+    int i;
+    if (anet_tcp_connect(c, a, 1000) || anet_tcp_write(*c, up, sizeof up - 1, &n, 1000)) return 0;
+    for (i = 0; i < 100; i++) {
+        anet_server_run(s, 10);
+        if (anet_tcp_read(*c, b, sizeof b, &n, 0) == ANET_OK) return n > 12 && !memcmp(b, "HTTP/1.1 101", 12);
+    }
+    return 0;
+}
+
+static int ws_hears(anet_server *s, anet_sock *c, const char *text) {
+    uint8_t b[64];
+    size_t n, k = strlen(text);
+    int i;
+    for (i = 0; i < 100; i++) {
+        anet_server_run(s, 5);
+        if (anet_tcp_read(c, b, sizeof b, &n, 0) == ANET_OK) return n == k + 2 && b[0] == 0x81 && b[1] == k && !memcmp(b + 2, text, k);
+    }
+    return 0;
+}
+
+static void test_server_loop(void) {
+    static const char big_rq[] = "GET /big HTTP/1.1\r\nHost: x\r\n\r\n", hello_rq[] = "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n";
+    static uint8_t in[24u << 20];
+    enum { MANY = 300 };
+    static anet_sock *many[MANY];
+    anet_server_opts o;
+    anet_server *s = 0;
+    anet_sock *c = 0, *c2 = 0;
+    anet_addr a;
+    size_t n, got, i, k, one;
+    uint64_t t0;
+    char rq[1024], *p = rq;
+    int ok;
+    memset(&o, 0, sizeof o);
+    o.handler = handler, o.max_conns = MANY + 20, o.idle_timeout_ms = 400, o.max_body = 100000;
+    CHECK(anet_server_new(&s, &o) == ANET_OK && anet_server_spawn(s) == ANET_OK && anet_server_addr(s, &a) == ANET_OK, "a server");
+    if (!s) return;
+    CHECK(!loop_name || !strcmp(anet_server_backend(s), loop_name), "its loop is %s", anet_server_backend(s));
+    /* one answer, to know its length */
+    CHECK(anet_tcp_connect(&c, &a, 1000) == ANET_OK && anet_tcp_write(c, big_rq, sizeof big_rq - 1, &n, 1000) == ANET_OK && anet_tcp_shutdown(c) == ANET_OK, "a client that sends FIN with its request");
+    one = drink(c, in, sizeof in, sizeof in, 1 << 20, 0);
+    CHECK(one > sizeof big && !memcmp(in, "HTTP/1.1 200", 12) && !memcmp(in + one - sizeof big, big, sizeof big), "gets the whole answer: %u", (unsigned)one);
+    anet_tcp_close(c), c = 0;
+    /* 20 requests at once, their 20 MiB read slowly: more than twice the idle timeout, never all in memory */
+    for (i = 0; i < 20; i++) memcpy(p, big_rq, sizeof big_rq - 1), p += sizeof big_rq - 1;
+    anet_mutex_lock(mu);
+    peak = now_bytes, k = now_bytes;
+    anet_mutex_unlock(mu);
+    t0 = anet_now_ms();
+    CHECK(anet_tcp_connect(&c, &a, 1000) == ANET_OK && anet_tcp_write(c, rq, (size_t)(p - rq), &n, 1000) == ANET_OK, "20 requests in one write");
+    got = drink(c, in, sizeof in, 20 * one, 200000, 10);
+    for (ok = got == 20 * one, i = 0; ok && i < 20; i++) ok = !memcmp(in + i * one, "HTTP/1.1 200", 12) && !memcmp(in + (i + 1) * one - sizeof big, big, sizeof big);
+    CHECK(ok, "20 answers of 1 MiB to a slow reader: %u of %u bytes in %u ms", (unsigned)got, (unsigned)(20 * one), (unsigned)(anet_now_ms() - t0));
+    anet_mutex_lock(mu);
+    n = peak - k;
+    anet_mutex_unlock(mu);
+    CHECK(n < (6u << 20), "at most a few of them in memory: %u bytes", (unsigned)n);
+    anet_tcp_close(c), c = 0;
+    /* idle: closed after its time, not before */
+    CHECK(anet_tcp_connect(&c, &a, 1000) == ANET_OK && anet_tcp_write(c, hello_rq, sizeof hello_rq - 1, &n, 1000) == ANET_OK && drink(c, in, sizeof in, 60, 1000, 0) >= 60, "one more");
+    t0 = anet_now_ms();
+    CHECK(anet_tcp_read(c, in, 1, &n, 5000) == ANET_CLOSED && anet_now_ms() - t0 >= 250 && anet_now_ms() - t0 < 3000, "an idle connection closed after %u ms", (unsigned)(anet_now_ms() - t0));
+    anet_tcp_close(c), c = 0;
+    /* a body too large: the refusal arrives though the client is still sending */
+    for (ok = 1, i = 0; i < 5; i++) {
+        static const char up[] = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\n";
+        CHECK(anet_tcp_connect(&c, &a, 1000) == ANET_OK && anet_tcp_write(c, up, sizeof up - 1, &n, 1000) == ANET_OK, "an upload");
+        for (k = 0; k < 20; k++) anet_tcp_write(c, big, 50000, &n, 1000), anet_sleep_ms(1);
+        ok &= anet_tcp_read(c, in, 1000, &n, 3000) == ANET_OK && n > 12 && !memcmp(in, "HTTP/1.1 413", 12);
+        anet_tcp_close(c), c = 0;
+    }
+    CHECK(ok, "413 seen by a client that sends its body anyway");
+    /* 300 connections at once, each asked twice */
+    for (ok = 1, i = 0; i < MANY; i++) ok &= anet_tcp_connect(&many[i], &a, 5000) == ANET_OK && anet_tcp_write(many[i], hello_rq, sizeof hello_rq - 1, &n, 1000) == ANET_OK;
+    for (i = 0; i < MANY; i++) ok &= anet_tcp_read(many[i], in, 1000, &n, 5000) == ANET_OK && n > 11 && !memcmp(in + n - 11, "hello world", 11);
+    for (i = 0; i < MANY; i++) anet_tcp_close(many[i]), many[i] = 0;
+    CHECK(ok, "%d connections at once", MANY);
+    anet_server_free(s), s = 0;
+    /* never more than max_conns: the next one waits until one goes */
+    o.max_conns = 1, o.idle_timeout_ms = 30000;
+    CHECK(anet_server_new(&s, &o) == ANET_OK && anet_server_spawn(s) == ANET_OK && anet_server_addr(s, &a) == ANET_OK, "a server for one");
+    CHECK(anet_tcp_connect(&c, &a, 1000) == ANET_OK && anet_tcp_write(c, hello_rq, sizeof hello_rq - 1, &n, 1000) == ANET_OK && anet_tcp_read(c, in, 1000, &n, 3000) == ANET_OK, "the first");
+    CHECK(anet_tcp_connect(&c2, &a, 1000) == ANET_OK && anet_tcp_write(c2, hello_rq, sizeof hello_rq - 1, &n, 1000) == ANET_OK && anet_tcp_read(c2, in, 1000, &n, 150) == ANET_ERR_TIMEOUT, "the second waits");
+    anet_tcp_close(c), c = 0;
+    CHECK(anet_tcp_read(c2, in, 1000, &n, 3000) == ANET_OK && n > 11, "and is served then");
+    anet_tcp_close(c2), c2 = 0;
+    anet_server_free(s), s = 0;
+    /* messages from outside of the server's callbacks, and from another connection's */
+    memset(&o, 0, sizeof o);
+    o.handler = handler, o.on_ws = ws_keep;
+    heard = 0;
+    CHECK(anet_server_new(&s, &o) == ANET_OK && anet_server_addr(s, &a) == ANET_OK && ws_raw(s, &a, &c) && ws_raw(s, &a, &c2), "two WebSockets on a server run by hand");
+    {
+        uint8_t f[32];
+        n = frame_of(f, 1, 1, 1, "one", 3);
+        anet_tcp_write(c, f, n, &k, 1000);
+        for (i = 0; i < 100 && !heard; i++) anet_server_run(s, 10);
+        CHECK(heard && anet_ws_send(heard, 1, "outside", 7) == ANET_OK && ws_hears(s, c, "outside"), "sent from outside");
+        n = frame_of(f, 1, 1, 1, "two", 3);
+        anet_tcp_write(c2, f, n, &k, 1000);
+        CHECK(ws_hears(s, c, "two"), "sent by the other connection's callback");
+    }
+    anet_tcp_close(c), anet_tcp_close(c2);
+    anet_server_free(s);
+}
+
 static void test_server_guards(void) {
     static const struct {
         const char *req;
@@ -2937,6 +4116,30 @@ static void test_tls_net(void) {
         CHECK(rc == ANET_CLOSED && cn.rlen >= 11 && !memcmp(cn.rb + cn.rlen - 11, "hello world", 11), "anet_server ends TLS with close_notify: %d", rc);
         anet_conn_close(&cn);
         anet_tls_ctx_free(cx);
+    }
+    { /* a client that is gone without close_notify leaves its place at once; one that says all it has to say and closes is answered */
+        static const char rq[] = "GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        anet_server_opts so;
+        anet_server *one = 0;
+        anet_tls_ctx *cx = 0;
+        char why[200];
+        memset(&so, 0, sizeof so);
+        so.handler = handler, so.max_conns = 1, so.cert_pem = P.leaf, so.cert_len = strlen(P.leaf), so.key_pem = P.key, so.key_len = strlen(P.key);
+        CHECK(anet_server_new(&one, &so) == ANET_OK && anet_server_spawn(one) == ANET_OK && anet_tls_ctx_client(&cx, &co.tls, ANET_ALPN_H1) == ANET_OK, "a TLS server for one");
+        for (v = 0; v < 4 && one && cx; v++) {
+            anet_conn cn;
+            uint64_t dl = anet_deadline(5000);
+            memset(&cn, 0, sizeof cn);
+            rc = anet_conn_open(&cn, "127.0.0.1", port_of(one), 0, 0, 0, cx, "localhost", ANET_ALPN_H1, dl, why, sizeof why);
+            if (!rc) rc = anet_conn_write(&cn, rq, sizeof rq - 1, dl);
+            if (v == 3 && !rc && (anet_tls_close(cn.tls) || td_out(cn.s, cn.tls))) rc = ANET_ERR_TLS;
+            if (!rc) rc = anet_conn_fill(&cn, dl);
+            CHECK(rc == ANET_OK && cn.rlen >= 11 && !memcmp(cn.rb + cn.rlen - 11, "hello world", 11), "TLS client %d after the one before it was gone: %d", v, rc);
+            if (cn.tls) anet_tls_free(cn.tls), cn.tls = 0; /* no close_notify */
+            anet_conn_close(&cn);
+        }
+        anet_tls_ctx_free(cx);
+        anet_server_free(one);
     }
     anet_server_free(s), anet_server_free(ex);
     test_ws_net(1);
@@ -3396,6 +4599,37 @@ static int s_h2_trailers(void) {
 }
 
 /* the pipelined pair to the server while its allocations fail: whole responses in order, or an early end */
+/* a loop with some of everything: whatever fails, each operation started is called back once and all memory comes back */
+static int s_loop(void) {
+    anet_loop *l = 0;
+    anet_loop_handle h[2] = {0, 0}, uh = 0;
+    anet_sock *u = 0;
+    anet_addr a;
+    static lrec r[8], tm[40];
+    uint8_t in[200];
+    int rc, i, started = 0, called = 0;
+    memset(r, 0, sizeof r), memset(tm, 0, sizeof tm);
+    if ((rc = anet_loop_new(&l, 0)) != 0) return rc;
+    for (i = 0; !rc && i < 40; i++) rc = anet_timer_add(l, 0, (uint64_t)(i % 7), 0, on_tick, &tm[i]);
+    if (!rc) rc = loop_pair(l, "127.0.0.1:0", h);
+    if (!rc) rc = anet_loop_read(l, h[1], in, 100, 0, on_io, &r[0]), started += !rc;
+    if (!rc) rc = anet_loop_write(l, h[0], big, 100, 0, on_io, &r[1]), started += !rc;
+    if (!rc) rc = spin(l, &r[0].calls, 1, 3000) ? r[0].status : ANET_ERR_TIMEOUT;
+    if (!rc && memcmp(in, big, r[0].n)) rc = ANET_ERR_PROTOCOL;
+    anet_addr_parse(&a, "127.0.0.1:0", 0);
+    if (!rc && !(rc = anet_udp_open(&u, ANET_AF_INET))) {
+        anet_udp_bind(u, &a), anet_sock_local(u, &a);
+        if ((rc = anet_loop_attach(l, u, &uh)) != 0) anet_udp_close(u);
+    }
+    if (!rc) rc = anet_loop_recvfrom(l, uh, in, 100, 0, on_dgram, &r[2]), started += !rc;
+    if (!rc) rc = anet_loop_sendto(l, uh, big, 100, &a, 0, on_io, &r[3]), started += !rc;
+    if (!rc) rc = spin(l, &r[2].calls, 1, 3000) ? r[2].status : ANET_ERR_TIMEOUT;
+    for (i = 4; !rc && i < 7; i++) rc = anet_loop_read(l, h[i & 1], in, 100, 0, on_io, &r[i]), started += !rc; /* in flight at the end */
+    anet_loop_free(l);
+    for (i = 0; i < 8; i++) called += r[i].calls;
+    return called == started ? rc : ANET_ERR_STATE + 1000;
+}
+
 static int s_server_pipe(void) {
     anet_server *srv = start_server(0, 0, 0, 0);
     int r;
@@ -3414,6 +4648,7 @@ static void test_oom(void) {
     total += run_oom("HTTP/2 requests going out", s_h2_send, 400);
     total += run_oom("HTTP/2 trailers tried again", s_h2_trailers, 200);
     total += run_oom("SSE", s_sse, 100);
+    total += run_oom("the event loop", s_loop, 200);
     total += run_oom("WebSocket frames", s_ws, 100);
     total += run_oom("HTTP/1.1 client and server", s_client_h1, 900);
     total += run_oom("HTTP/2 client and server", s_client_h2, 900);
@@ -3610,17 +4845,32 @@ static void test_fuzz(long iters) {
 
 int main(int argc, char **argv) {
     long fuzz = 5000;
-    int i, quick = 0;
+    int i, quick = 0, loop_only = 0, probe = 0;
     setvbuf(stdout, NULL, _IONBF, 0);
     snprintf(work, sizeof work, "build/test-work");
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--fuzz") && i + 1 < argc) fuzz = atol(argv[++i]);
         else if (!strcmp(argv[i], "--work") && i + 1 < argc) snprintf(work, sizeof work, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--quick")) quick = 1;
+        else if (!strcmp(argv[i], "--loop")) loop_only = 1;
+        else if (!strcmp(argv[i], "--backend") && i + 1 < argc) loop_name = argv[++i];
+        else if (!strcmp(argv[i], "--probe") && i + 1 < argc) loop_name = argv[++i], probe = 1;
 #ifndef ANET_NO_TLS
         else if (!strcmp(argv[i], "--write-pki") && i + 1 < argc) return write_pki(argv[++i]);
 #endif
     }
+    if (loop_name) {
+        static const char *const names[] = {"", "epoll", "io_uring", "iocp", "kqueue"};
+        for (i = 1; i < 5 && strcmp(loop_name, names[i]); i++) {}
+        anet_loop_prefer = i; /* 5: refused */
+    }
+    if (probe) {
+        anet_loop *l = 0;
+        int rc = anet_loop_new(&l, 0);
+        anet_loop_free(l);
+        return rc != ANET_OK;
+    }
+    anet_os_fd_room(2048);
     MKDIR(work);
     if (anet_mutex_new(&mu) != ANET_OK || anet_init() != ANET_OK) return 2;
     anet_set_allocator(t_alloc, t_free, 0);
@@ -3645,6 +4895,13 @@ int main(int argc, char **argv) {
         while (bc > 0) big2[o++] = (uint8_t)bb, bb >>= 8, bc -= 8;
         memset(big2 + o, 0, 8);
     }
+    if (loop_only) {
+        test_loop(quick ? 10 : 100);
+        anet_set_allocator(0, 0, 0);
+        CHECK(n_alloc == n_free, "leaked %ld blocks", n_alloc - n_free);
+        printf("the event loop (%s): %d checks, %d failures\n", loop_name ? loop_name : "its own choice", checks, fails);
+        return fails ? 1 : 0;
+    }
     test_addr();
     test_url();
     test_dns_codec();
@@ -3665,6 +4922,7 @@ int main(int argc, char **argv) {
     test_transport();
     if (getenv("LEAKDBG")) printf("after test_transport: %ld live\n", live());
     test_ipc();
+    test_loop(quick ? 3 : 20);
     if (getenv("LEAKDBG")) printf("after test_ipc: %ld live\n", live());
     test_dns_net();
     if (getenv("LEAKDBG")) printf("after test_dns_net: %ld live\n", live());
@@ -3674,6 +4932,7 @@ int main(int argc, char **argv) {
     test_client_keep_alive();
     if (getenv("LEAKDBG")) printf("after test_http_script: %ld live\n", live());
     test_server_guards();
+    test_server_loop();
     test_pipeline();
     if (getenv("LEAKDBG")) printf("after test_server_guards: %ld live\n", live());
     test_ws_net(0);

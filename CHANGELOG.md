@@ -2,6 +2,31 @@
 
 All notable user-facing changes to this project are documented here.
 
+## v1.1.0
+
+Everything of 1.0.1 compiles and works as before; no function, type or default was changed.
+
+- **An event loop** (`anet_loop_*`, `anet_timer_*`): one thread, any number of sockets, one model on
+  every system. Operations on TCP, UDP, Unix sockets and named pipes are started and called back when
+  they are done: I/O completion ports on Windows, io_uring on Linux (epoll where the kernel lacks or
+  forbids it), kqueue on macOS. Timers, cancelling, closing with operations in flight, wake-ups from
+  other threads and signal handlers, ids that never match what uses their slot later. No library
+  behind it: no libuv, no liburing, no kernel header. `anet_tcp_open` makes a socket to connect in it.
+- **The server runs on it**: idle connections cost next to nothing. With 2,000 of them 1.0.1 answered
+  about 60 times fewer requests a second than with none on Windows, about 6 times fewer on Linux.
+- **Fixed in the server** (all in 1.0.0 and 1.0.1):
+  - a TLS client that disconnected without a close_notify was never let go: it kept its place in
+    `max_conns` for good and one CPU core busy. Please update when you serve TLS;
+  - a client that half-closed right after its request (as `nc -N` does) often got no answer;
+  - on Windows, a client still sending a body over the limit was reset before it could read the 413;
+  - a client that read a long response slowly was cut off by the idle timeout while it was reading.
+- `acuens-net serve --json` and `--bench` say which `loop_backend` they use; `--bench` measures timers,
+  connections and throughput of the loop; `--selftest` covers it.
+- `anet_tcp_listen` on Windows honours a backlog above 200.
+- `test/invariants.json` lists every limit and the audit holds the sources to it; `test/fuzz_entry.c`
+  is a target for coverage-guided fuzzers.
+- The program grew by 12 to 20 KB (about 265 KB with TLS, 170 KB without).
+
 ## v1.0.1
 
 - **Security fix in the HTTP/1.1 client**: the client decided whether to keep a connection by looking
