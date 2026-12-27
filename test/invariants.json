@@ -11,7 +11,7 @@
   "src/anet_http1.c": {"LINE_MAX_": 8192, "TRAILER_MAX": 16384},
   "src/anet_h2.c": {"MAX_HEADERS": 128, "BLOCK_MAX": 65536, "CONT_MAX": 32, "RST_MAX": 200, "CTRL_MAX": 1048576},
   "src/anet_os.c": {"HE_MAX": 32, "FILE_MAX_PATH": 4096},
-  "src/anet_server.c": {"ACCEPTS": 16, "OUT_HIGH": 65536, "WRITE_MAX": 131072, "LAST_MS": 1000},
+  "src/anet_server.c": {"ACCEPTS": 16, "OUT_HIGH": 65536, "WRITE_MAX": 131072, "H2_TRANSIT": 524288, "LAST_MS": 1000},
   "build.sh": {
     "MAX_LINUX_GCC": 295000,
     "MAX_WIN_GCC": 305000,
@@ -52,6 +52,8 @@
     "DRAIN_MS": "what anet_loop_free waits for the system at most; after that the loop is lost on purpose, since the system may still write into it",
     "RST_MAX": "RST_STREAM frames in 10 s; more is ENHANCE_YOUR_CALM and the end of the connection",
     "OUT_HIGH": "output of one HTTP/1.1 connection of the server above which its next requests and files wait",
+    "CTRL_MAX": "frames that answer or refuse a peer that does not read; 64 KiB past it is ENHANCE_YOUR_CALM. DATA never counts",
+    "H2_TRANSIT": "an HTTP/2 connection of the server with max_body + OUT_HIGH + this waiting makes no further answer: whole requests wait, and it is still read. Files are not counted: 80 KiB a stream at most",
     "LAST_MS": "what a connection that is closed for an error may still take to read the answer",
     "max_response_body_bytes": "decoded: a decompression bomb stops there with ANET_ERR_LIMIT",
     "allocations": "every one may fail: ANET_ERR_NOMEM or a closed connection, nothing leaks, no operation is lost"

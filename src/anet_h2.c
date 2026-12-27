@@ -473,6 +473,7 @@ struct anet_h2 {
     anet_h2_settings local, peer;
     anet_hpack *enc, *dec;
     anet_buf in, out, hb;
+    size_t out_data; /* of out: DATA frames, which no flood is made of */
     int64_t conn_swin, conn_rwin;
     uint32_t conn_consumed, next_id, last_peer, hb_stream, goaway_code, goaway_last;
     h2s *streams;
@@ -645,16 +646,21 @@ void anet_h2_set_ctx(anet_h2 *h, void *ctx) {
 uint32_t anet_h2_goaway_code(const anet_h2 *h) { return h ? h->goaway_code : 0; }
 size_t anet_h2_active(const anet_h2 *h) { return h ? h->active : 0; }
 
+int anet_h2_broken(const anet_h2 *h) { return h->err; }
+
 int anet_h2_can_open(const anet_h2 *h) {
     return h && !h->err && !h->goaway_recv && !h->goaway_sent && h->active < h->peer.max_concurrent_streams && h->next_id < 0x7fffffffu;
 }
 
 size_t anet_h2_queued(const anet_h2 *h, uint32_t id) {
     const h2s *s;
+    size_t n;
     if (!h) return 0;
-    for (s = h->streams; s; s = s->next)
+    for (n = h->out.n, s = h->streams; s; s = s->next) {
         if (s->id == id) return s->q.n + (s->q_end && !s->local_done ? 1 : 0);
-    return 0;
+        n += s->q.n; /* blocks that are all in memory: the sum fits */
+    }
+    return id ? 0 : n;
 }
 
 /* ------------------------------------------------------------------ headers */
@@ -802,14 +808,29 @@ int anet_h2_goaway(anet_h2 *h, uint32_t code) {
     return ANET_OK;
 }
 
-/* queued DATA (and trailers) as the windows allow, the streams in turn */
-static int flush(anet_h2 *h) {
+/* the streams from s on come first now, those before it last */
+static void turn(anet_h2 *h, h2s *s) {
+    h2s **pp = &h->streams, *first = h->streams;
+    if (s == first) return;
+    while (*pp != s) pp = &(*pp)->next;
+    *pp = 0, h->streams = s;
+    while (s->next) s = s->next;
+    s->next = first;
+}
+
+/* queued DATA (and trailers) as the windows allow, the streams in turn, until most bytes wait in out: the rest
+   stays with its stream, where a reset drops it, and the next call goes on with the stream whose turn it is */
+static int flush(anet_h2 *h, size_t most) {
     int progress = 1, rc;
     while (progress && !h->err) {
         h2s *s, *next;
         progress = 0;
         for (s = h->streams; s; s = next) {
             uint32_t id = s->id;
+            if (h->out.n >= most) {
+                turn(h, s);
+                return ANET_OK;
+            }
             next = s->next;
             if (s->local_done || (h->server && !s->head_sent)) continue;
             if (s->q.n) {
@@ -818,8 +839,10 @@ static int flush(anet_h2 *h) {
                 if (can <= 0) continue;
                 k = s->q.n < (size_t)can ? s->q.n : (size_t)can;
                 if (k > h->peer.max_frame_size) k = h->peer.max_frame_size;
+                if (k > most) k = most;
                 if ((rc = frame(h, F_DATA, k == s->q.n && s->q_end && !s->n_trailers ? FL_END_STREAM : 0, id, s->q.p, k)) != 0) return rc;
                 s->swin -= (int64_t)k, h->conn_swin -= (int64_t)k;
+                h->out_data += 9 + k;
                 anet_buf_drop(&s->q, k);
                 progress = 1;
                 if (!s->q.n && s->q_end && !s->n_trailers) {
@@ -851,17 +874,20 @@ static int flush(anet_h2 *h) {
     return ANET_OK;
 }
 
-int anet_h2_out(anet_h2 *h, const uint8_t **p, size_t *n) {
+int anet_h2_out_most(anet_h2 *h, const uint8_t **p, size_t *n, size_t most) {
     int rc;
     if (!h || !p || !n) return ANET_ERR_ARG;
-    rc = flush(h);
+    rc = flush(h, most);
     *p = h->out.p, *n = h->out.n;
     return rc;
 }
 
+int anet_h2_out(anet_h2 *h, const uint8_t **p, size_t *n) { return anet_h2_out_most(h, p, n, (size_t)-1); }
+
 int anet_h2_out_commit(anet_h2 *h, size_t n) {
     if (!h || n > h->out.n) return ANET_ERR_ARG;
     anet_buf_drop(&h->out, n);
+    h->out_data -= ANET_MIN(h->out_data, n); /* as if DATA went first: too little of it at worst, the flood check stays safe */
     return ANET_OK;
 }
 
@@ -1124,7 +1150,7 @@ int anet_h2_recv(anet_h2 *h, const void *data, size_t n) {
         rc = on_frame(h, type, flags, id, f + 9, len);
         off += 9 + len;
         if (rc == ANET_ERR_NOMEM) return rc;
-        if (h->out.n > CTRL_MAX + 65536 && !h->err) rc = conn_error(h, E_CALM, "control flood");
+        if (h->out.n - h->out_data > CTRL_MAX + 65536 && !h->err) rc = conn_error(h, E_CALM, "control flood");
         if (rc < 0 || h->err) break;
         rc = ANET_OK;
     }

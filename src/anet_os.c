@@ -1629,9 +1629,12 @@ int anet_file_open(anet_file **out, const char *root, const char *rel, uint64_t 
     free(rr);
     free(rf);
     if (rc) return rc;
-    if (fstat(fd, &st) != 0 || !(f = (anet_file *)anet_alloc(sizeof *f))) {
+    f = (anet_file *)anet_alloc(sizeof *f);
+    if (!f || fstat(fd, &st) != 0) {
+        rc = f ? ANET_ERR_IO : ANET_ERR_NOMEM;
+        anet_free(f);
         close(fd);
-        return ANET_ERR_IO;
+        return rc;
     }
     f->fd = fd;
     *kind = S_ISDIR(st.st_mode) ? ANET_FILE_DIR : S_ISREG(st.st_mode) ? ANET_FILE_REG : 0;

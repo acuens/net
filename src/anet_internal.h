@@ -211,6 +211,9 @@ int anet_h1_status_line(anet_buf *b, int version, int status);
 const char *anet_http_reason(int status);
 int anet_http_header_ok(const char *name, const char *value);
 void anet_h2_set_ctx(anet_h2 *h, void *ctx); /* the callback's context from now on */
+/* anet_h2_out for a caller that writes a piece at a time: no more DATA is framed once most bytes wait */
+int anet_h2_out_most(anet_h2 *h, const uint8_t **p, size_t *n, size_t most);
+int anet_h2_broken(const anet_h2 *h); /* past repair: what is queued goes out, nothing more is taken */
 
 /* ------------------------------------------------------------------ WebSocket (anet_ws.c) */
 

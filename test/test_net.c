@@ -728,7 +728,7 @@ static int hp_cb(void *ctx, const anet_h2_event *ev) {
         if (ev->type == ANET_H2_HEADERS)
             for (p->heads++, p->hn_count = 0; p->hn_count < ev->n_headers && p->hn_count < 4; p->hn_count++)
                 snprintf(p->hn[p->hn_count], sizeof p->hn[0], "%s", ev->headers[p->hn_count].name);
-        if (p->server && ev->end_stream) { /* the request is whole: the answer */
+        if (p->server && ev->end_stream && p->body_len >= 0) { /* the request is whole: the answer */
             static const anet_header resp[2] = {{":status", "200"}, {"content-type", "application/octet-stream"}};
             static const anet_header tr[1] = {{"x-checksum", "ok"}};
             uint8_t *b = big3;
@@ -832,6 +832,60 @@ static int raw_run(hpeer *s) {
     anet_h2_new(&s->h, 1, 0, hp_cb, s);
     rc = anet_h2_recv(s->h, raw.p, raw.n);
     return rc;
+}
+
+/* DATA that waits in a session: never taken for a flood, the streams in turn, dropped with its stream */
+static void test_h2_queues(void) {
+    static const anet_header ok[1] = {{":status", "200"}};
+    hpeer c, s;
+    anet_header h[4];
+    anet_h2_settings st;
+    const uint8_t *p;
+    uint32_t ids[20];
+    size_t n, i, q, least;
+    int k, rc = 0;
+    memset(&st, 0, sizeof st);
+    st.initial_window_size = 4u << 20;
+    hp_pair(&c, &s, &st, 0);
+    s.body_len = -1; /* answered here */
+    req_headers(h, "/");
+    for (i = 0; i < 20; i++) anet_h2_request(c.h, h, 4, 0, &ids[i]);
+    hp_pump(&c, &s, 1 << 20);
+    for (i = 0; i < 20; i++) rc |= anet_h2_response(s.h, ids[i], ok, 1, 0) | anet_h2_data(s.h, ids[i], big, 200000, 1);
+    n = anet_h2_queued(s.h, 0);
+    CHECK(!rc && n > 20 * 200000 && n < 20 * 200000 + 2000, "4 MB queued on 20 streams: %u", (unsigned)n);
+    /* a piece at a time: a little is framed, and every stream moves on */
+    for (k = 0; k < 10; k++) {
+        CHECK(anet_h2_out_most(s.h, &p, &n, 65536) == ANET_OK && n >= 65536 && n < 65536 + 16384 + 9, "a piece: %u bytes", (unsigned)n);
+        anet_h2_recv(c.h, p, n), anet_h2_out_commit(s.h, n);
+    }
+    for (least = 200000, i = 0; i < 20; i++) least = ANET_MIN(least, c.got[ids[i] / 2]);
+    CHECK(least >= 16384, "the slowest of 20 streams has %u bytes after 640 KB", (unsigned)least);
+    q = anet_h2_queued(s.h, 0);
+    anet_h2_reset(c.h, ids[3], 8), anet_h2_out(c.h, &p, &n), anet_h2_recv(s.h, p, n);
+    CHECK(s.resets == 1 && anet_h2_queued(s.h, 0) + 100000 < q, "a reset drops what waited: %u, then %u bytes", (unsigned)q, (unsigned)anet_h2_queued(s.h, 0));
+    hp_free(&c, &s);
+    /* all of it at once, as anet_h2_out always did; committed in part, and then what a peer says is no flood */
+    for (k = 0; k < 2; k++) {
+        hp_pair(&c, &s, &st, 0);
+        s.body_len = -1;
+        anet_h2_request(c.h, h, 4, 1, &ids[0]);
+        hp_pump(&c, &s, 1 << 20);
+        anet_h2_response(s.h, ids[0], ok, 1, 0);
+        for (i = 0; i < 3; i++) anet_h2_data(s.h, ids[0], big, sizeof big, i == 2);
+        rc = anet_h2_out(s.h, &p, &n);
+        CHECK(rc == ANET_OK && n > 3 * sizeof big, "3 MiB framed at once: %u", (unsigned)n);
+        anet_h2_out_commit(s.h, 131072);
+        raw.n = 0;
+        raw_frame(4, 1, 0, 0, 0);
+        for (i = 0; i < (k ? 70000u : 100u); i++) raw_frame(6, 0, 0, "12345678", 8);
+        rc = anet_h2_recv(s.h, raw.p, raw.n);
+        CHECK(k ? rc == ANET_ERR_H2 && anet_h2_goaway_code(s.h) == 11 : rc == ANET_OK, "%u PINGs behind 3 MiB of DATA: %d, GOAWAY %u", k ? 70000u : 100u, rc,
+              anet_h2_goaway_code(s.h));
+        q = anet_h2_queued(s.h, 0);
+        CHECK(q < 3 * sizeof big + 1400000, "and %u bytes queued", (unsigned)q);
+        hp_free(&c, &s);
+    }
 }
 
 static void test_h2(void) {
@@ -1074,6 +1128,7 @@ static void test_h2(void) {
             anet_h2_free(s.h);
         }
     }
+    test_h2_queues();
     raw.n = 0;
     anet_buf_put(&raw, "GET / HTTP/1.1\r\n\r\n", 18);
     CHECK(raw_run(&s) == ANET_ERR_H2, "not the preface");
@@ -1632,6 +1687,11 @@ static int handler(void *ctx, const anet_server_req *rq, anet_server_resp *w) {
     if (!strcmp(rq->path, "/gzip")) return anet_server_respond(w, 200, gz, 2, gzbody, gzlen);
     if (!strcmp(rq->path, "/bomb")) return anet_server_respond(w, 200, gz, 2, big2, 4000);
     if (!strcmp(rq->path, "/big")) return anet_server_respond(w, 200, text, 1, big, sizeof big);
+    if (!strcmp(rq->path, "/huge")) {
+        int rc = anet_server_start(w, 200, text, 1), i;
+        for (i = 0; !rc && i < 3; i++) rc = anet_server_write(w, big, sizeof big);
+        return rc ? rc : anet_server_end(w);
+    }
     if (!strcmp(rq->path, "/echo")) {
         copy_hdr(HS.auth, sizeof HS.auth, rq, "authorization");
         copy_hdr(HS.cookie, sizeof HS.cookie, rq, "cookie");
@@ -2069,6 +2129,17 @@ static void ipc_server(void *p) {
     anet_ipc_close(c);
 }
 
+/* an endpoint nobody else has: several of these programs may run at once */
+static void ipc_name(char *out, size_t cap, const char *what) {
+#if defined(_WIN32)
+    uint32_t r = 0;
+    anet_random(&r, sizeof r);
+    snprintf(out, cap, "acuens-net-%s-%08x", what, (unsigned)r);
+#else
+    snprintf(out, cap, "%.80s/%s.sock", work, what); /* within sun_path: 104 bytes (macOS), 108 (Linux) */
+#endif
+}
+
 static void test_ipc(void) {
     char name[200], buf[65536];
     anet_sock *l = 0, *c = 0;
@@ -2076,11 +2147,7 @@ static void test_ipc(void) {
     size_t n, w, got = 0;
     uint64_t t0;
     int rc;
-#if defined(_WIN32)
-    snprintf(name, sizeof name, "acuens-net-test-%u", (unsigned)(anet_now_ms() & 0xffffff));
-#else
-    snprintf(name, sizeof name, "%.90s/ipc.sock", work); /* within sun_path: 104 bytes (macOS), 108 (Linux) */
-#endif
+    ipc_name(name, sizeof name, "test");
     CHECK(anet_ipc_listen(&l, name) == ANET_OK, "IPC listen");
     if (!l) return;
     {
@@ -2513,14 +2580,6 @@ static void test_loop_udp(const char *at) {
               "%s: still receives after a datagram to nobody: %d", at, r.status);
     }
     anet_loop_free(l);
-}
-
-static void ipc_name(char *out, size_t cap, const char *what) {
-#if defined(_WIN32)
-    snprintf(out, cap, "acuens-net-%s-%u", what, (unsigned)(anet_now_ms() & 0xffffff));
-#else
-    snprintf(out, cap, "%.80s/%s.sock", work, what); /* within sun_path */
-#endif
 }
 
 static void test_loop_ipc(void) {
@@ -3264,6 +3323,14 @@ static int body_src(void *ctx, void *buf, size_t cap, size_t *n) {
     return 0;
 }
 
+static int is_huge(const anet_resp *r) { /* /huge: big three times over */
+    size_t i;
+    if (r->body_len != 3 * sizeof big) return 0;
+    for (i = 0; i < 3; i++)
+        if (memcmp(r->body + i * sizeof big, big, sizeof big)) return 0;
+    return 1;
+}
+
 static int sse_count;
 static int sse_seen(void *ctx, const anet_sse_event *ev) {
     (void)ctx;
@@ -3297,6 +3364,12 @@ static void test_http_net(void) {
     rc = get(c, url, &r, 1);
     CHECK(rc == ANET_OK && r.reused && anet_client_pooled(c) == 1, "the pooled connection reused: %d reused %d", rc, r.reused);
     anet_resp_free(&r);
+    for (i = 1; i <= 2; i++) {
+        snprintf(url, sizeof url, "%s/huge", base);
+        rc = get(c, url, &r, i);
+        CHECK(rc == ANET_OK && is_huge(&r), "3 MiB over HTTP/%d: %d", i, rc);
+        if (!rc) anet_resp_free(&r);
+    }
     /* chunked, gzip, a bomb */
     snprintf(url, sizeof url, "%s/chunked", base);
     rc = get(c, url, &r, 1);
@@ -3766,6 +3839,319 @@ static void test_server_loop(void) {
     anet_server_free(s);
 }
 
+/* ---- a server run by hand and an HTTP/2 client that reads, or does not */
+
+static int open_yet(int rc) { return rc == ANET_OK || rc == ANET_WANT_READ || rc == ANET_WANT_WRITE; } /* a read or write that does not wait */
+
+typedef struct h2peer {
+    anet_server *s;
+    anet_sock *k;
+    hpeer c;
+    int hits, gone; /* requests that reached the handler; the connection ended */
+} h2peer;
+
+static int bulk(void *ctx, const anet_server_req *rq, anet_server_resp *w) { /* /N: N bytes, the stream's own */
+    size_t n = (size_t)atol(rq->path + 1), i;
+    uint8_t *b;
+    int rc;
+    ((h2peer *)ctx)->hits++;
+    if (!strncmp(rq->path, "/files/", 7)) return anet_server_file(w, work, rq);
+    if (!(b = (uint8_t *)malloc(n + 1))) return 1;
+    for (i = 0; i < n; i++) b[i] = pat(i, rq->stream);
+    rc = anet_server_respond(w, 200, 0, 0, b, n);
+    free(b);
+    return rc;
+}
+
+static int h2_send_raw(h2peer *p, int type, int flags, uint32_t id, const void *d, size_t n) { /* behind the session's back */
+    size_t done;
+    raw.n = 0;
+    raw_frame(type, flags, id, d, n);
+    return anet_tcp_write(p->k, raw.p, raw.n, &done, 1000);
+}
+
+static int h2_say(h2peer *p) { /* what the client's session has to send */
+    const uint8_t *d;
+    size_t n, done;
+    if (anet_h2_out(p->c.h, &d, &n) != ANET_OK) return ANET_ERR_NOMEM;
+    if (!open_yet(anet_tcp_write(p->k, d, n, &done, 0))) p->gone = 1; /* no more than the server takes now */
+    return anet_h2_out_commit(p->c.h, done);
+}
+
+static int h2_hear(h2peer *p, size_t most) { /* up to most bytes of what is there: whether anything came */
+    static uint8_t b[65536];
+    size_t n;
+    int rc = anet_tcp_read(p->k, b, ANET_MIN(most, sizeof b), &n, 0);
+    if (!open_yet(rc) || (rc == ANET_OK && anet_h2_recv(p->c.h, b, n) != ANET_OK)) p->gone = 1;
+    return rc == ANET_OK;
+}
+
+static uint32_t h2_ask(h2peer *p, const char *path) {
+    anet_header h[4];
+    uint32_t id = 0;
+    req_headers(h, path);
+    if (anet_h2_request(p->c.h, h, 4, 1, &id) != ANET_OK) return 0;
+    h2_say(p);
+    return id;
+}
+
+static int h2_open(h2peer *p, size_t max_body, uint32_t window) {
+    anet_server_opts o;
+    anet_h2_settings st;
+    anet_addr a;
+    memset(p, 0, sizeof *p), memset(&o, 0, sizeof o), memset(&st, 0, sizeof st);
+    o.handler = bulk, o.ctx = p, o.http2 = 1, o.max_body = max_body;
+    st.initial_window_size = window;
+    return anet_server_new(&p->s, &o) || anet_server_addr(p->s, &a) || anet_tcp_connect(&p->k, &a, 1000) || anet_h2_new(&p->c.h, 0, &st, hp_cb, &p->c);
+}
+
+static void h2_shut(h2peer *p) {
+    anet_h2_free(p->c.h);
+    anet_tcp_close(p->k);
+    anet_server_free(p->s);
+}
+
+static void h2_turns(h2peer *p, int n) { /* the server alone */
+    while (n--) anet_server_run(p->s, 1);
+}
+
+/* on until so many streams ended here, or the connection did */
+static void h2_until(h2peer *p, int ends) {
+    uint64_t dl = anet_deadline(20000);
+    while (p->c.ends < ends && !p->gone && !p->c.goaways && anet_left(dl)) {
+        anet_server_run(p->s, 1);
+        while (h2_hear(p, 65536)) {}
+        h2_say(p);
+    }
+}
+
+static size_t peak_from(size_t base) {
+    size_t n;
+    anet_mutex_lock(mu);
+    n = peak - base;
+    anet_mutex_unlock(mu);
+    return n;
+}
+
+static size_t peak_start(void) {
+    size_t n;
+    anet_mutex_lock(mu);
+    n = peak = now_bytes;
+    anet_mutex_unlock(mu);
+    return n;
+}
+
+static void test_server_h2(void) {
+    enum { MANY = 40, EACH = 200000 };
+    h2peer p;
+    uint8_t w[8];
+    uint32_t ids[MANY], id, small;
+    size_t base, most; /* bytes sent, in the flood */
+    char path[600];
+    int i, k, ok, hits;
+    /* 2 MiB while the client says what clients say: SETTINGS ACK, PING, another request */
+    ok = !h2_open(&p, 0, 4u << 20);
+    CHECK(ok, "an HTTP/2 client and its server");
+    id = h2_ask(&p, "/2097152");
+    for (i = 0; i < 20 && !p.c.heads; i++) h2_turns(&p, 1), h2_hear(&p, 1000);
+    memcpy(w, "acuens!!", 8);
+    anet_h2_ping(p.c.h, w);
+    small = h2_ask(&p, "/5");
+    h2_until(&p, 2);
+    CHECK(p.c.goaways == 0 && p.c.pings == 1 && p.c.got[id / 2] == 2097152 && p.c.sum[id / 2] == 2097152 && p.c.got[small / 2] == 5,
+          "2 MiB, a PING and a second stream: %u and %u bytes, %d GOAWAY (code %u)", (unsigned)p.c.got[id / 2], (unsigned)p.c.got[small / 2], p.c.goaways,
+          p.c.last_code);
+    h2_shut(&p);
+    /* a real flood: PINGs from a client that reads nothing */
+    ok = !h2_open(&p, 0, 4u << 20);
+    h2_ask(&p, "/2097152");
+    h2_turns(&p, 10);
+    raw.n = 0;
+    for (i = 0; i < 1000; i++) raw_frame(6, 0, 0, "12345678", 8);
+    base = peak_start();
+    for (most = 0, i = 0; ok && i < 20000 && most < (32u << 20); i++) { /* 32 MB, or as much as the server takes */
+        size_t done = 0, off = most % raw.n;
+        if (!open_yet(anet_tcp_write(p.k, raw.p + off, raw.n - off, &done, 0))) break;
+        if (!done && i > 500) break;
+        most += done;
+        anet_server_run(p.s, 0);
+    }
+    CHECK(peak_from(base) < (8u << 20), "PINGs from a client that reads nothing: %u bytes in memory", (unsigned)peak_from(base));
+    h2_until(&p, 1000);
+    CHECK(p.c.goaways == 1 && p.c.last_code == 11 && most < (32u << 20), "and refused: %d GOAWAY, code %u, after %u KB", p.c.goaways, p.c.last_code, (unsigned)(most >> 10));
+    h2_shut(&p);
+    /* 40 answers of 200 KB to a client that opens no window (k 0), or does not read (k 1): a few are made and wait,
+       the other requests wait for them; once the client lets go, all of them arrive */
+    for (k = 0; k < 2; k++) {
+        static const uint8_t none[6] = {0, 4, 0, 0, 0, 0}, inc[4] = {0, 4, 0, 0};
+        ok = !h2_open(&p, 65536, 4u << 20) && !h2_say(&p) && (k || !h2_send_raw(&p, 4, 0, 0, none, 6));
+        h2_turns(&p, 5);
+        base = peak_start();
+        for (i = 0; ok && i < MANY; i++) {
+            char at[16];
+            snprintf(at, sizeof at, "/%d", EACH);
+            ids[i] = h2_ask(&p, at);
+            h2_turns(&p, 2);
+            if (!k) h2_hear(&p, 65536);
+        }
+        h2_turns(&p, 20);
+        hits = p.hits, most = peak_from(base);
+        CHECK(ok && most < (3u << 20), "k %d: %d of 40 answers made, %u bytes in memory", k, hits, (unsigned)most);
+        if (!k) {
+            CHECK(hits >= 1 && hits <= 4 && p.c.ends == 0, "no window: %d answers made", hits);
+            anet_h2_ping(p.c.h, w), h2_say(&p);
+            for (i = 0; i < 100 && !p.c.pings; i++) h2_turns(&p, 1), h2_hear(&p, 65536);
+            CHECK(p.c.pings == 1, "the connection is still read: a PING is answered");
+            anet_h2_reset(p.c.h, ids[0], 8), anet_h2_reset(p.c.h, ids[MANY - 1], 8); /* one that waits for a window, one for its turn */
+            h2_say(&p), h2_turns(&p, 5);
+            CHECK(p.hits == hits + 1, "a reset makes room for the next: %d", p.hits);
+            for (i = 1; i < MANY - 1; i++) h2_send_raw(&p, 8, 0, ids[i], inc, 4), h2_turns(&p, 1);
+        }
+        h2_until(&p, k ? MANY : MANY - 2);
+        for (ok = 0, i = 0; i < MANY; i++) ok += p.c.got[ids[i] / 2] == EACH && p.c.sum[ids[i] / 2] == EACH;
+        CHECK(ok == (k ? MANY : MANY - 2) && p.c.goaways == 0, "k %d: %d answers whole, %d GOAWAY", k, ok, p.c.goaways);
+        CHECK(peak_from(base) < (6u << 20), "never much in memory: %u bytes", (unsigned)peak_from(base));
+        h2_shut(&p);
+    }
+    /* a long file is no backlog: another answer overtakes it, however small max_body is */
+    path_of(path, sizeof path, "files");
+    MKDIR(path);
+    path_of(path, sizeof path, "files/long.bin");
+    for (i = 0; i < 4; i++) memcpy(big3 + i * 262144, big, 262144);
+    CHECK(put_file(path, big3, sizeof big3) == 0, "a file");
+    ok = !h2_open(&p, 1000, 4u << 20);
+    for (i = 0; i < 3; i++) ids[i] = h2_ask(&p, "/files/long.bin");
+    h2_turns(&p, 10);
+    small = h2_ask(&p, "/7");
+    for (i = 0; ok && i < 10000 && !p.gone && !p.c.got[small / 2]; i++) h2_turns(&p, 1), h2_hear(&p, 65536), h2_say(&p);
+    CHECK(ok && p.c.got[small / 2] == 7 && p.c.ends == 1, "a small answer overtakes three files: %u bytes, %d ended", (unsigned)p.c.got[small / 2], p.c.ends);
+    h2_until(&p, 4);
+    CHECK(p.c.got[ids[0] / 2] == sizeof big3 && p.c.got[ids[2] / 2] == sizeof big3, "and the files are whole");
+    h2_shut(&p);
+    anet_buf_free(&raw);
+}
+
+/* a WebSocket message and a PING while allocations fail, by hand: both answers, or the connection ends */
+static void test_ws_nomem(void) {
+    static uint8_t in[80000], out[80000];
+    static const char up[] = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    int behind, whole = 0, ended = 0;
+    long k, was = injected;
+    for (behind = 0; behind < 2; behind++) /* 1: the frames come right behind the upgrade */
+        for (k = 0; k < 200; k++) {
+            anet_server_opts o;
+            anet_server *s = 0;
+            anet_sock *c = 0;
+            anet_addr a;
+            size_t n, m, got = 0, sent = 0, want = 70000 + 10 + 4 + 2;
+            long before = injected;
+            int i, rc = ANET_OK;
+            memset(&o, 0, sizeof o);
+            o.handler = handler, o.on_ws = ws_echo;
+            if (anet_server_new(&s, &o) || anet_server_addr(s, &a)) break;
+            m = behind ? sizeof up - 1 : 0, want += behind ? 129 : 0;
+            memcpy(out, up, m);
+            CHECK(behind ? anet_tcp_connect(&c, &a, 1000) == ANET_OK : ws_raw(s, &a, &c), "a WebSocket");
+            m += frame_of(out + m, 1, 2, 1, big, 70000);
+            m += frame_of(out + m, 1, 9, 1, "ping", 4);
+            anet_server_run(s, 0);
+            inject(k);
+            for (i = 0; i < 400 && got < want && open_yet(rc); i++) {
+                n = 0;
+                if (sent < m) anet_tcp_write(c, out + sent, ANET_MIN(m - sent, (size_t)9000), &n, 0), sent += n;
+                anet_server_run(s, 1);
+                rc = anet_tcp_read(c, in + got, sizeof in - got, &n, 0);
+                if (rc == ANET_OK) got += n;
+            }
+            inject(-1);
+            CHECK(got == want || !open_yet(rc), "allocation %ld failing (%d): %u of %u bytes and the connection still open", k, behind,
+                  (unsigned)got, (unsigned)want);
+            whole += got == want, ended += got != want;
+            anet_tcp_close(c);
+            anet_server_free(s);
+            if (injected == before) break; /* nothing failed: the end */
+        }
+    CHECK(whole >= 2 && ended >= 5, "%d answered, %d ended by %ld failures", whole, ended, injected - was);
+}
+
+static size_t deny; /* allocations of this size and more fail */
+static void *deny_alloc(void *ctx, size_t n) { return deny && n >= deny ? NULL : t_alloc(ctx, n); }
+
+/* no memory for a connection: accepting pauses; and what max_requests does to the other connections */
+static void test_server_edges(void) {
+    enum { MANY = 48 };
+    static const char hello[] = "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n", bigrq[] = "GET /big HTTP/1.1\r\nHost: x\r\n\r\n";
+    static const char chunked_rq[] = "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n61a80\r\n";
+    static uint8_t in[sizeof big + 4096];
+    anet_server_opts o;
+    anet_server *s = 0;
+    anet_sock *c[MANY] = {0};
+    anet_addr a;
+    size_t n, got = 0;
+    uint64_t t0, ms;
+    int i, k, shut = 0, rc = ANET_OK, ends = 0;
+    memset(&o, 0, sizeof o);
+    o.handler = handler;
+    CHECK(anet_server_new(&s, &o) == ANET_OK && anet_server_addr(s, &a) == ANET_OK, "a server");
+    anet_server_run(s, 0);
+    anet_set_allocator(deny_alloc, t_free, 0);
+    deny = 16384; /* a connection's own */
+    t0 = anet_now_ms();
+    for (i = 0; i < MANY; i++) anet_tcp_connect(&c[i], &a, 1000);
+    for (i = 0; i < 100; i++) anet_server_run(s, 0);
+    ms = anet_now_ms() - t0;
+    for (i = 0; i < MANY; i++) shut += c[i] && !open_yet(anet_tcp_read(c[i], in, 1, &n, 0));
+    CHECK(shut >= 1 && shut <= 16 * (1 + (int)(ms / 50)), "no memory: %d connections refused in %u ms, the others wait", shut, (unsigned)ms);
+    deny = 0;
+    for (i = 0, k = 0; i < MANY; i++) { /* the last: memory is back */
+        if (!c[i]) continue;
+        anet_tcp_write(c[i], hello, sizeof hello - 1, &n, 1000);
+        for (rc = ANET_WANT_READ, t0 = anet_deadline(3000); rc == ANET_WANT_READ && anet_left(t0);) anet_server_run(s, 1), rc = anet_tcp_read(c[i], in, 1000, &n, 0);
+        k += rc == ANET_OK;
+        anet_tcp_close(c[i]), c[i] = 0;
+    }
+    anet_set_allocator(t_alloc, t_free, 0);
+    CHECK(k == MANY - shut, "and are served once there is memory: %d of %d", k, MANY - shut);
+    anet_server_free(s), s = 0;
+    /* 0 idle, 1 with half a request, 2 with a long answer under way and another request behind it, 3 asks last */
+    o.max_requests = 2;
+    CHECK(anet_server_new(&s, &o) == ANET_OK && anet_server_addr(s, &a) == ANET_OK, "a server for 2 requests");
+    for (i = 0; i < 4; i++) CHECK(anet_tcp_connect(&c[i], &a, 1000) == ANET_OK, "client %d", i);
+    anet_tcp_write(c[1], hello, 10, &n, 1000);
+    anet_tcp_write(c[2], bigrq, sizeof bigrq - 1, &n, 1000), anet_tcp_write(c[2], hello, sizeof hello - 1, &n, 1000);
+    for (i = 0; i < 100 && !anet_server_served(s); i++) anet_server_run(s, 5);
+    anet_tcp_write(c[3], hello, sizeof hello - 1, &n, 1000), anet_tcp_write(c[3], hello, sizeof hello - 1, &n, 1000);
+    t0 = anet_now_ms(), rc = ANET_OK;
+    for (k = ANET_OK; k == ANET_OK && anet_now_ms() - t0 < 10000;) {
+        k = anet_server_run(s, 5);
+        if (open_yet(rc)) rc = anet_tcp_read(c[2], in + got, sizeof in - got, &n, 0), got += rc == ANET_OK ? n : 0;
+        else anet_tcp_close(c[2]), c[2] = 0;
+    }
+    ms = anet_now_ms() - t0;
+    CHECK(k == ANET_CLOSED && ms < 5000 && anet_server_served(s) == 2, "after max_requests: %d after %u ms, %u served", k, (unsigned)ms, (unsigned)anet_server_served(s));
+    CHECK(got > sizeof big && !memcmp(in + got - sizeof big, big, sizeof big), "the answer under way is whole: %u bytes", (unsigned)got);
+    for (i = 0; i < 4; i++)
+        if (c[i]) {
+            for (rc = ANET_OK, got = 0; rc == ANET_OK;) rc = anet_tcp_read(c[i], in + got, 4096, &n, 1000), got += rc == ANET_OK ? n : 0;
+            ends += rc != ANET_ERR_TIMEOUT && (i == 3) == (got > 0);
+        }
+    CHECK(ends == 3, "the others were closed: %d", ends);
+    for (i = 0; i < 4; i++) anet_tcp_close(c[i]);
+    anet_server_free(s), s = 0;
+    /* a max_body as large as size_t goes: no sum with it wraps */
+    memset(&o, 0, sizeof o);
+    o.handler = handler, o.max_body = o.max_header_bytes = (size_t)-1;
+    CHECK(anet_server_new(&s, &o) == ANET_OK && anet_server_addr(s, &a) == ANET_OK && anet_tcp_connect(&c[0], &a, 1000) == ANET_OK, "a server without a limit");
+    anet_tcp_write(c[0], chunked_rq, sizeof chunked_rq - 1, &n, 1000);
+    for (i = 0; i < 8; i++) anet_tcp_write(c[0], big, 50000, &n, 1000), anet_server_run(s, 1), anet_server_run(s, 1), anet_server_run(s, 1), anet_server_run(s, 1);
+    anet_tcp_write(c[0], "\r\n0\r\n\r\n", 7, &n, 1000);
+    for (rc = ANET_WANT_READ, i = 0; i < 1000 && rc == ANET_WANT_READ; i++) anet_server_run(s, 2), rc = anet_tcp_read(c[0], in, 1000, &n, 0);
+    in[rc ? 0 : n] = 0;
+    CHECK(strstr((char *)in, "POST 400000"), "400000 bytes in a chunk: [%.40s]", (char *)in);
+    anet_tcp_close(c[0]);
+    anet_server_free(s);
+}
+
 static void test_server_guards(void) {
     static const struct {
         const char *req;
@@ -4052,6 +4438,12 @@ static void test_tls_net(void) {
               "HTTPS version %d: %d, group %04x, ALPN %s", v, rc, r.tls_group, r.alpn);
         if (!rc) anet_resp_free(&r);
     }
+    for (v = 1; v <= 2; v++) {
+        snprintf(url, sizeof url, "https://localhost:%u/huge", port_of(s));
+        rc = get(c, url, &r, v);
+        CHECK(rc == ANET_OK && is_huge(&r), "3 MiB over TLS, HTTP/%d: %d", v, rc);
+        if (!rc) anet_resp_free(&r);
+    }
     snprintf(url, sizeof url, "https://127.0.0.1:%u/big", port_of(s));
     rc = get(c, url, &r, 2);
     CHECK(rc == ANET_OK && r.body_len == sizeof big && !memcmp(r.body, big, sizeof big), "1 MiB over h2 and TLS by IP address: %d", rc);
@@ -4153,11 +4545,7 @@ static void test_ipc_http(void) {
     anet_client_opts co;
     anet_resp r;
     int rc;
-#if defined(_WIN32)
-    snprintf(name, sizeof name, "acuens-net-http-%u", (unsigned)(anet_now_ms() & 0xffffff));
-#else
-    snprintf(name, sizeof name, "%.90s/http.sock", work);
-#endif
+    ipc_name(name, sizeof name, "http");
     if (!(s = start_server(0, 0, 0, name))) {
         CHECK(0, "an HTTP server on IPC");
         return;
@@ -4640,6 +5028,32 @@ static int s_server_pipe(void) {
     return r == 3 ? ANET_OK : ANET_ERR_NOMEM;
 }
 
+/* answers that wait for a window and a request that waits for them: each whole, reset, or the connection ends at once */
+static int s_h2_wait(void) {
+    static const uint8_t none[15] = {0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0}, wide[15] = {0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 64, 0, 0};
+    h2peer p;
+    uint32_t ids[3];
+    uint64_t dl = anet_deadline(5000);
+    size_t n;
+    long was = injected;
+    int i, ok = !h2_open(&p, 1000, 4u << 20);
+    if (ok) h2_say(&p), anet_tcp_write(p.k, none, sizeof none, &n, 1000);
+    for (i = 0; ok && i < 3; i++) ok = (ids[i] = h2_ask(&p, i < 2 ? "/400000" : "/300000")) != 0, h2_turns(&p, 2);
+    if (ok) {
+        CHECK(p.hits <= 2 || injected != was, "the third request waits: %d answers made", p.hits);
+        anet_tcp_write(p.k, wide, sizeof wide, &n, 1000);
+        while (p.c.ends + p.c.resets < 3 && !p.gone && !p.c.goaways && anet_left(dl)) {
+            anet_server_run(p.s, 1);
+            while (h2_hear(&p, 65536)) {}
+            h2_say(&p);
+        }
+        CHECK(anet_left(dl), "allocation %ld failing: %d answers, %d resets and the connection still open", fail_at, p.c.ends, p.c.resets);
+        for (i = 0; i < 3; i++) ok &= p.c.got[ids[i] / 2] == (i < 2 ? 400000 : 300000) && p.c.sum[ids[i] / 2] == p.c.got[ids[i] / 2];
+    }
+    h2_shut(&p);
+    return ok ? ANET_OK : ANET_ERR_NOMEM;
+}
+
 static void test_oom(void) {
     long total = 0;
     total += run_oom("inflate", s_inflate, 100);
@@ -4661,11 +5075,12 @@ static void test_oom(void) {
     test_reset_fail();
     pipe_files();
     total += run_oom("two pipelined requests behind a file (HTTP/1.1 server)", s_server_pipe, 900);
+    total += run_oom("HTTP/2 requests that wait for the answers before them", s_h2_wait, 400);
     total += run_oom("WebSocket client and server", s_ws_net, 900);
     total += run_oom("DNS resolver (UDP, then TCP)", s_dns, 400);
     printf("allocation failures: %ld injected over %ld runs (inflate, HPACK, HTTP/2, HTTP/2 requests and trailers going out, SSE, WebSocket, client "
-           "and server over HTTP/1.1, HTTP/2 and WebSocket, HTTP/2 uploads then a GET, streamed uploads, pipelined requests behind a file, the DNS "
-           "resolver); 0 crashes, 0 leaks, no half-sent request pooled, no response out of place\n",
+           "and server over HTTP/1.1, HTTP/2 and WebSocket, HTTP/2 uploads then a GET, streamed uploads, pipelined requests behind a file, HTTP/2 "
+           "requests behind a backlog, the DNS resolver); 0 crashes, 0 leaks, no half-sent request pooled, no response out of place\n",
            injected, total);
 }
 
@@ -4843,9 +5258,21 @@ static void test_fuzz(long iters) {
 
 /* ------------------------------------------------------------------ main */
 
+static void test_server(void) {
+    test_server_guards();
+    test_server_loop();
+    if (getenv("LEAKDBG")) printf("after test_server_loop: %ld live\n", live());
+    test_server_h2();
+    if (getenv("LEAKDBG")) printf("after test_server_h2: %ld live\n", live());
+    test_ws_nomem();
+    test_server_edges();
+    test_pipeline();
+    if (getenv("LEAKDBG")) printf("after test_pipeline: %ld live\n", live());
+}
+
 int main(int argc, char **argv) {
     long fuzz = 5000;
-    int i, quick = 0, loop_only = 0, probe = 0;
+    int i, quick = 0, loop_only = 0, server_only = 0, probe = 0;
     setvbuf(stdout, NULL, _IONBF, 0);
     snprintf(work, sizeof work, "build/test-work");
     for (i = 1; i < argc; i++) {
@@ -4853,6 +5280,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--work") && i + 1 < argc) snprintf(work, sizeof work, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--quick")) quick = 1;
         else if (!strcmp(argv[i], "--loop")) loop_only = 1;
+        else if (!strcmp(argv[i], "--server")) server_only = 1;
         else if (!strcmp(argv[i], "--backend") && i + 1 < argc) loop_name = argv[++i];
         else if (!strcmp(argv[i], "--probe") && i + 1 < argc) loop_name = argv[++i], probe = 1;
 #ifndef ANET_NO_TLS
@@ -4895,11 +5323,12 @@ int main(int argc, char **argv) {
         while (bc > 0) big2[o++] = (uint8_t)bb, bb >>= 8, bc -= 8;
         memset(big2 + o, 0, 8);
     }
-    if (loop_only) {
-        test_loop(quick ? 10 : 100);
+    if (loop_only || server_only) {
+        if (loop_only) test_loop(quick ? 10 : 100);
+        else test_server();
         anet_set_allocator(0, 0, 0);
         CHECK(n_alloc == n_free, "leaked %ld blocks", n_alloc - n_free);
-        printf("the event loop (%s): %d checks, %d failures\n", loop_name ? loop_name : "its own choice", checks, fails);
+        printf("the %s (%s): %d checks, %d failures\n", loop_only ? "event loop" : "server", loop_name ? loop_name : "its own choice", checks, fails);
         return fails ? 1 : 0;
     }
     test_addr();
@@ -4931,10 +5360,7 @@ int main(int argc, char **argv) {
     test_http_script();
     test_client_keep_alive();
     if (getenv("LEAKDBG")) printf("after test_http_script: %ld live\n", live());
-    test_server_guards();
-    test_server_loop();
-    test_pipeline();
-    if (getenv("LEAKDBG")) printf("after test_server_guards: %ld live\n", live());
+    test_server();
     test_ws_net(0);
     if (getenv("LEAKDBG")) printf("after test_ws_net: %ld live\n", live());
     test_proxy_net();

@@ -483,7 +483,7 @@ int anet_h2_data(anet_h2 *h, uint32_t id, const void *data, size_t n, int end_st
 int anet_h2_reset(anet_h2 *h, uint32_t id, uint32_t code);
 int anet_h2_ping(anet_h2 *h, const uint8_t opaque[8]);
 int anet_h2_goaway(anet_h2 *h, uint32_t code);
-size_t anet_h2_queued(const anet_h2 *h, uint32_t id); /* bytes of the stream not sent yet */
+size_t anet_h2_queued(const anet_h2 *h, uint32_t id); /* bytes of the stream not sent yet; id 0: of all streams, with the frames made already */
 int anet_h2_can_open(const anet_h2 *h);               /* 1: a new stream may start */
 size_t anet_h2_active(const anet_h2 *h);              /* open streams */
 uint32_t anet_h2_goaway_code(const anet_h2 *h);       /* the error code of a GOAWAY sent or received */
@@ -636,7 +636,7 @@ typedef struct anet_server_opts { /* all zero: the defaults */
     size_t max_conns;        /* (0: 256) */
     size_t max_header_bytes; /* (0: 65536) */
     size_t max_headers;      /* (0: 128) */
-    size_t max_body;         /* a request body (0: 16 MiB) */
+    size_t max_body;         /* a request body (0: 16 MiB); HTTP/2 requests wait while this and 576 KiB of answers do */
     int idle_timeout_ms;     /* (0: 30000) */
     uint64_t max_requests;   /* stop after this many responses (0: never) */
 } anet_server_opts;

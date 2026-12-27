@@ -117,9 +117,13 @@ and one write in flight and a timer. What arrives goes through TLS, HTTP/1.1 par
 chunked bodies, 100-continue) or an HTTP/2 session, all without I/O of their own, and what they produce
 goes out in writes of at most 128 KiB. Nothing blocks and no turn looks at idle connections. A
 connection with 64 KiB of output waiting gets no further file data and no further request until the
-peer has read some of it. The idle timer is set anew by every completed read or write, so a slow
-reader is alive as long as it reads. A connection closed for an error first sends its answer, then
-goes on reading for up to a second, since closing with unread input would reset the connection and
+peer has read some of it. HTTP/2 frames at most 128 KiB ahead, its streams in turn; the rest stays with
+its stream, where a reset drops it. Once `max_body` and 576 KiB of answers wait, because the peer does
+not read or opens no window, no further answer is made: requests that are whole wait for room, the
+oldest first, while the connection is still read, since the WINDOW_UPDATE that ends it comes that way.
+The idle timer is set anew by every completed read or write, so a slow reader is alive as long as it
+reads. A connection closed for an error, or because `max_requests` was reached, first sends its answer,
+then goes on reading for up to a second, since closing with unread input would reset the connection and
 destroy the answer. `anet_server_stop` stops the loop, from any thread or a signal handler.
 A handler answers at once, streams (chunked on HTTP/1.1, DATA frames on HTTP/2), sends SSE events,
 serves a file (read as the socket drains; one byte range; the path resolved under the root and
@@ -131,7 +135,7 @@ checked again after symbolic links) or takes the connection over as a WebSocket.
 | --- | --- |
 | HTTP/1.1 | bare CR or LF, NUL, obs-fold, whitespace before the colon, non-token names, Transfer-Encoding with Content-Length, two different Content-Lengths, codings other than chunked, chunk sizes over 15 hex digits, heads over the limit |
 | HPACK | integers over 28 bits, indexes outside the tables, table size updates above the limit or after a field, Huffman padding over 7 bits or not all ones, EOS inside a string |
-| HTTP/2 | pseudo-headers out of order, missing or repeated, upper-case names, connection-specific fields, frames over the maximum size, windows past 2^31-1, more than 32 CONTINUATION frames or 64 KiB per block, more than 200 RST_STREAM per 10 s, more than 1 MiB of control frames waiting |
+| HTTP/2 | pseudo-headers out of order, missing or repeated, upper-case names, connection-specific fields, frames over the maximum size, windows past 2^31-1, more than 32 CONTINUATION frames or 64 KiB per block, more than 200 RST_STREAM per 10 s, more than 1 MiB of control frames waiting (DATA of our own does not count) |
 | DNS | forward pointers, more than 32 jumps, names over 255 bytes, counts beyond the message, replies with another id, question or source |
 | inflate | over-subscribed codes, distances before the first byte, bad checksums or sizes, output over the caller's limit |
 | WebSocket | unmasked client frames, masked server frames, RSV bits, unknown opcodes, fragmented or long control frames, non-minimal lengths, invalid UTF-8 across fragments, bad close codes, messages over the limit |

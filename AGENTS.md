@@ -50,7 +50,7 @@ local IPC, with TLS 1.3 from acuens/tls. `libacuens_net.a`, `include/acuens_net.
 ./build.sh build         # build/acuens-net, build/libacuens_net.a, build/libacuens_tls.a
 ./build.sh build-plain   # build/acuens-net-plain, build/libacuens_net_plain.a
 ./build.sh test          # test_net (+ plain, trapping UBSan; on Linux io_uring and epoll, ASan, TSan), embed_test x2, cli_test.py, interop_parity.py
-build/test_net --loop    # the event loop only (--backend epoll | io_uring)
+build/test_net --loop    # the event loop only; --server: the server only (--backend epoll | io_uring)
 ./build.sh bench         # --bench
 ./build.sh audit         # binaries, source, workflows, deps, privacy, arm64
 ```

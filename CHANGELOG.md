@@ -19,7 +19,12 @@ Everything of 1.0.1 compiles and works as before; no function, type or default w
     `max_conns` for good and one CPU core busy. Please update when you serve TLS;
   - a client that half-closed right after its request (as `nc -N` does) often got no answer;
   - on Windows, a client still sending a body over the limit was reset before it could read the 413;
-  - a client that read a long response slowly was cut off by the idle timeout while it was reading.
+  - a client that read a long response slowly was cut off by the idle timeout while it was reading;
+  - an HTTP/2 client that opened no window and kept asking had up to 100 answers of any size made and kept
+    for it: now its requests wait once more than `max_body` and 576 KiB of answers do;
+  - a WebSocket whose message or answer found no memory was left open, half broken: it is closed;
+  - with `max_requests` reached, idle HTTP/1.1 connections kept the server from ending until their idle
+    timeout, and requests past the limit could still be answered.
 - `acuens-net serve --json` and `--bench` say which `loop_backend` they use; `--bench` measures timers,
   connections and throughput of the loop; `--selftest` covers it.
 - `anet_tcp_listen` on Windows honours a backlog above 200.

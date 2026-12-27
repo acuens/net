@@ -11,8 +11,9 @@
 
 enum { M_H1, M_H2, M_WS };
 
-typedef struct sreq { /* an HTTP/2 request on its way in */
+typedef struct sreq { /* an HTTP/2 request on its way in, or whole and waiting (h2_ready) */
     uint32_t id;
+    int whole;
     anet_header *h;
     size_t n;
     anet_buf body;
@@ -34,7 +35,7 @@ typedef struct sconn {
     int held;      /* requests in c->in wait for the answers before them to go out */
     int eof;       /* the peer sends nothing more: what is there is answered, then it closes */
     int closing;   /* no more answers: what is pending goes out, then it closes */
-    int fault;     /* closing for what the peer sent: it may be sending still */
+    int fault;     /* closing before the peer expects it: it may be sending still */
     int bye;       /* TLS: close_notify or an alert was the last record */
     int leaving;   /* FIN is out: the peer has LAST_MS to read the answer and close */
     int dead;      /* closed by the next pump() */
@@ -65,6 +66,7 @@ struct anet_server_resp {
 #define ACCEPTS 16        /* in flight at once */
 #define OUT_HIGH 65536    /* output enough: files and further requests wait */
 #define WRITE_MAX 131072  /* one write: its end is how a slow reader shows it is alive */
+#define H2_TRANSIT 524288 /* HTTP/2: frames, records and the write under way take less; more is a backlog */
 #define LAST_MS 1000
 
 struct anet_server {
@@ -95,6 +97,8 @@ int anet_server_new(anet_server **out, const anet_server_opts *o) {
     if (!s->o.max_header_bytes) s->o.max_header_bytes = 65536;
     if (!s->o.max_headers) s->o.max_headers = 128;
     if (!s->o.max_body) s->o.max_body = 16u << 20;
+    s->o.max_body = ANET_MIN(s->o.max_body, (size_t)-1 / 4); /* sums with them stay sums */
+    s->o.max_header_bytes = ANET_MIN(s->o.max_header_bytes, (size_t)-1 / 4);
     if (!s->o.idle_timeout_ms) s->o.idle_timeout_ms = 30000;
     if ((o->cert_pem != 0) != (o->key_pem != 0)) rc = ANET_ERR_ARG;
 #ifdef ANET_NO_TLS
@@ -251,15 +255,30 @@ static void tls_fail(sconn *c) {
    again; with nothing there nothing would bring it back here, so the connection ends */
 static size_t frames(sconn *c, const uint8_t **p) {
     size_t n = 0;
-    if (anet_h2_out(c->h2, p, &n) != ANET_OK && !n) c->dead = 1;
+    if (anet_h2_out_most(c->h2, p, &n, WRITE_MAX) != ANET_OK && !n) c->dead = 1;
     return n;
 }
+
+/* what waits for the peer is more than one answer may be. Not counted: files, of which every stream holds a
+   piece at most (top_up) */
+static int backlog(const sconn *c) {
+    const fsrc *f;
+    size_t n = c->out.n + (c->wb.n - c->woff) + c->ct.n, most = c->srv->o.max_body + OUT_HIGH;
+    if (c->mode == M_H2) {
+        n += anet_h2_queued(c->h2, 0), most += H2_TRANSIT;
+        for (f = c->files; f; f = f->next) n -= anet_h2_queued(c->h2, f->id);
+    }
+    return n > most;
+}
+
+static void h2_ready(sconn *c);
 
 /* the next bytes for the peer into c->wb, which nobody uses now; none are left when it stays empty */
 static void fill(sconn *c) {
     anet_buf *next = &c->out, t;
     const uint8_t *p;
     size_t n;
+    if (c->mode == M_H2) h2_ready(c);
     for (;;) { /* files, and the requests that waited for them or for the output to drain */
         top_up(c);
         if (c->dead || !c->held || c->files || c->out.n >= OUT_HIGH) break;
@@ -528,7 +547,7 @@ int anet_server_file(anet_server_resp *w, const char *root, const anet_server_re
     }
     h[0].name = "Content-Type", h[0].value = mime(rel);
     anet_free(rel);
-    if (rc) return status_only(w, rc == ANET_ERR_ARG ? 403 : 404);
+    if (rc) return status_only(w, rc == ANET_ERR_ARG ? 403 : rc == ANET_ERR_NOMEM ? 500 : 404);
     h[1].name = "Accept-Ranges", h[1].value = "bytes";
     rr = range(anet_header_get(req->headers, req->n_headers, "range"), size, &a, &b);
     if (rr < 0) {
@@ -589,7 +608,8 @@ int anet_server_ws_accept(anet_server_resp *w, const anet_server_req *req) {
         return ANET_ERR_WS;
     }
     anet_ws_accept_key(key, acc);
-    /* room for the whole 101 first, then the session: the head below cannot fail half written */
+    /* room for the whole 101 first, then the session: the head below cannot fail half written. Messages: 16 MiB
+       at most, on purpose not max_body, which is for the bodies of HTTP requests */
     if ((rc = anet_buf_room(&w->c->out, 160)) != 0 || (rc = anet_ws_new_server(&w->c->ws, ws_sink, w->c, 0)) != 0) return rc;
     out_str(w->c, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ");
     out_str(w->c, acc), out_str(w->c, "\r\n\r\n");
@@ -641,6 +661,15 @@ static void h1_error(sconn *c, int status) {
     c->in.n = 0;
 }
 
+/* the frames in c->in, to on_ws */
+static void ws_input(sconn *c) {
+    size_t used = 0;
+    int rc = anet_ws_server_input(c->ws, c->in.p, c->in.n, &used, c->srv->o.on_ws, c->srv->o.ctx);
+    if (rc == ANET_CLOSED) c->closing = c->fault = 1;
+    else if (rc < 0) c->dead = 1; /* no memory: a message or an answer is lost, the session cannot go on */
+    anet_buf_drop(&c->in, used);
+}
+
 static void h1_process(sconn *c) {
     anet_server *s = c->srv;
     anet_header *hs;
@@ -649,7 +678,7 @@ static void h1_process(sconn *c) {
         c->dead = 1;
         return;
     }
-    while (!c->dead && !c->closing && c->mode == M_H1 && c->in.n) {
+    while (!c->dead && !c->closing && !spent(s) && c->mode == M_H1 && c->in.n) {
         anet_h1_head hd;
         size_t hl, body_at, total;
         int r = anet_h1_head_end(c->in.p, c->in.n, &hl), kind, close, rc;
@@ -759,12 +788,8 @@ static void h1_process(sconn *c) {
             anet_buf_drop(&c->in, total);
             c->continued = 0;
             if (close) c->closing = 1;
-            if (c->mode == M_WS && c->in.n) { /* frames right behind the upgrade */
-                size_t used = 0;
-                if (anet_ws_server_input(c->ws, c->in.p, c->in.n, &used, s->o.on_ws, s->o.ctx) == ANET_CLOSED) c->closing = c->fault = 1;
-                anet_buf_drop(&c->in, used);
-            }
-            if (spent(s) && c->mode == M_H1) c->closing = 1;
+            if (c->mode == M_WS && c->in.n) ws_input(c); /* frames right behind the upgrade */
+            if (spent(s) && c->mode == M_H1) c->closing = c->fault = 1; /* the peer does not know: more may be on its way */
         }
     }
     anet_free(hs);
@@ -813,6 +838,23 @@ static void h2_dispatch(sconn *c, sreq *r) {
     dispatch(c, &rq, r->id, 20, &close);
 }
 
+/* the whole requests, the oldest first. Behind a backlog they wait: a peer that never reads, or never opens a
+   window, has its answers in memory up to there and not one more. The connection is read all the same, since
+   the WINDOW_UPDATE or RST_STREAM that ends the backlog comes that way (RFC 9113 5.2.2) */
+static void h2_ready(sconn *c) {
+    while (!c->dead && !c->closing && !backlog(c)) {
+        sreq *r, *old = 0;
+        for (r = c->reqs; r; r = r->next)
+            if (r->whole) old = r; /* the newest is first */
+        if (!old) return;
+        sreq_find(c, old->id, 1);
+        h2_dispatch(c, old);
+        sreq_free(old);
+        if (anet_h2_broken(c->h2)) c->closing = c->fault = 1; /* no memory for a header block */
+        else if (spent(c->srv)) anet_h2_goaway(c->h2, 0);
+    }
+}
+
 static int h2_event(void *ctx, const anet_h2_event *ev) {
     sconn *c = (sconn *)ctx;
     sreq *r;
@@ -824,7 +866,7 @@ static int h2_event(void *ctx, const anet_h2_event *ev) {
             for (i = 0; i < ev->n_headers; i++) need += strlen(ev->headers[i].name) + strlen(ev->headers[i].value) + 2;
             if (!(r = (sreq *)anet_zalloc(sizeof *r)) || !(r->h = (anet_header *)anet_alloc(need))) {
                 anet_free(r);
-                anet_h2_reset(c->h2, ev->stream, 2);
+                if (anet_h2_reset(c->h2, ev->stream, 2)) c->dead = 1;
                 return 0;
             }
             p = (char *)(r->h + ev->n_headers);
@@ -841,7 +883,7 @@ static int h2_event(void *ctx, const anet_h2_event *ev) {
         if (!(r = sreq_find(c, ev->stream, 0))) return 0;
         if (r->body.n + ev->len > c->srv->o.max_body || anet_buf_put(&r->body, ev->data, ev->len)) {
             sreq_free(sreq_find(c, ev->stream, 1));
-            anet_h2_reset(c->h2, ev->stream, 11);
+            if (anet_h2_reset(c->h2, ev->stream, 11)) c->dead = 1;
             return 0;
         }
         break;
@@ -852,10 +894,9 @@ static int h2_event(void *ctx, const anet_h2_event *ev) {
         return 0;
     default: return 0;
     }
-    if (ev->end_stream && (r = sreq_find(c, ev->stream, 1)) != 0) {
-        h2_dispatch(c, r);
-        sreq_free(r);
-        if (spent(c->srv)) anet_h2_goaway(c->h2, 0);
+    if (ev->end_stream && (r = sreq_find(c, ev->stream, 0)) != 0) {
+        r->whole = 1;
+        h2_ready(c);
     }
     return 0;
 }
@@ -869,8 +910,7 @@ static int start_h2(sconn *c) {
 }
 
 static void process(sconn *c) {
-    anet_server *s = c->srv;
-    if (c->mode == M_H1 && s->o.http2 && c->in.n && !c->h2) {
+    if (c->mode == M_H1 && c->srv->o.http2 && c->in.n && !c->h2) {
         static const char pre[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
         size_t k = ANET_MIN(c->in.n, sizeof pre - 1);
         if (!memcmp(c->in.p, pre, k)) { /* h2c with prior knowledge */
@@ -887,9 +927,7 @@ static void process(sconn *c) {
         if (c->in.n && anet_h2_recv(c->h2, c->in.p, c->in.n) != ANET_OK) c->closing = c->fault = 1; /* GOAWAY is queued, it goes out first */
         c->in.n = 0;
     } else if (c->mode == M_WS && c->in.n) {
-        size_t used = 0;
-        if (anet_ws_server_input(c->ws, c->in.p, c->in.n, &used, s->o.on_ws, s->o.ctx) == ANET_CLOSED) c->closing = c->fault = 1;
-        anet_buf_drop(&c->in, used);
+        ws_input(c);
     }
 }
 
@@ -1017,13 +1055,9 @@ static void wrote(anet_loop *l, anet_loop_op op, int status, size_t n, void *u) 
     pump(c);
 }
 
-/* a peer that sends and never reads: its answers may take this much memory, then its requests wait */
-static int backlog(sconn *c) {
-    const uint8_t *p;
-    size_t n = c->out.n;
-    if (c->writing && c->mode == M_H2) n = frames(c, &p);
-    return c->writing && n > c->srv->o.max_body + OUT_HIGH;
-}
+/* a peer that sends and never reads: nothing more is read until its answers go out. HTTP/2 is, up to CTRL_MAX of
+   control frames in anet_h2.c, its requests wait in h2_ready; only answers to key updates are bounded here */
+static int choked(const sconn *c) { return c->writing && (c->mode == M_H2 ? c->ct.n > OUT_HIGH : backlog(c)); }
 
 /* on with a connection, whatever happened to it: the next write, the end, the next read */
 static void pump(sconn *c) {
@@ -1057,7 +1091,7 @@ static void pump(sconn *c) {
         }
         break;
     }
-    if (!c->gone && !c->dead && !c->reading && !c->eof && !c->held && (c->leaving || !c->closing) && !backlog(c)) {
+    if (!c->gone && !c->dead && !c->reading && !c->eof && !c->held && (c->leaving || !c->closing) && !choked(c)) {
         if (anet_loop_read(l, c->h, c->rb, sizeof c->rb, 0, got, c)) c->dead = 1;
         else c->reading = 1;
     }
@@ -1077,7 +1111,8 @@ static void accepted(anet_loop *l, anet_loop_op op, int status, anet_sock *k, co
     size_t i = 0;
     while (i + 1 < s->naccepts && s->accepts[i] != op) i++;
     s->accepts[i] = s->accepts[--s->naccepts];
-    if (status == ANET_OK && !spent(s) && (c = (sconn *)anet_zalloc(sizeof *c)) != 0) {
+    if (status == ANET_OK && !spent(s) && !(c = (sconn *)anet_zalloc(sizeof *c))) status = ANET_ERR_NOMEM;
+    if (c) {
         c->srv = s, c->peer = *peer, c->last = anet_now_ms();
 #ifndef ANET_NO_TLS
         if (s->tls && anet_tls_new(&c->tls, s->tls, 0, 0) != ANET_OK) status = ANET_ERR_NOMEM;
@@ -1123,13 +1158,15 @@ int anet_server_run(anet_server *s, int timeout_ms) {
     stir(s);
     if (rc == ANET_CLOSED) return rc;
     if (spent(s)) {
-        if (!s->over) { /* no new connections; those with HTTP/2 end when their streams have */
+        if (!s->over) { /* no new connections and no more answers: HTTP/1.1 ends after what is going out, HTTP/2 when its streams have */
             size_t i;
             sconn *c;
             s->over = 1;
             for (i = 0; i < s->naccepts; i++) anet_loop_cancel(s->loop, s->accepts[i]);
-            for (c = s->conns; c; c = c->next)
-                if (c->mode == M_H2) pump(c);
+            for (c = s->conns; c; c = c->next) {
+                if (c->mode == M_H1) c->closing = 1, c->fault |= c->in.n || c->writing;
+                if (c->mode != M_WS) pump(c);
+            }
         }
         if (!s->conns) {
             anet_server_stop(s);

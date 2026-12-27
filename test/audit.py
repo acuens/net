@@ -446,7 +446,7 @@ def remote_problem(url, any_author):
 
 def audit_privacy(root, any_author):
     nfiles = nobj = 0
-    remotes = []
+    remotes, tags = [], []
     for f in tracked(root):
         p = os.path.join(root, f)
         if os.path.isfile(p):
@@ -466,7 +466,9 @@ def audit_privacy(root, any_author):
             for w in set(who.split("\n")) - {""}:
                 check(w == IDENTITY, "privacy: commit identity %s (want %s)" % (w, IDENTITY))
         rc, tags, _ = run("git", "-C", root, "tag")
-        check(any_author or not tags.strip(), "privacy: tags exist before the release")
+        tags = tags.split()
+        for t in tags:
+            check(any_author or re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", t), "privacy: tag %s is not a release (vMAJOR.MINOR.PATCH)" % t)
         rc, rem, _ = run("git", "-C", root, "remote", "-v")
         for name, url in sorted({tuple(ln.split()[:2]) for ln in rem.splitlines() if len(ln.split()) >= 2}):
             why = remote_problem(url, any_author)
@@ -475,7 +477,8 @@ def audit_privacy(root, any_author):
     if not FAILS:
         print("audit privacy: %d tracked files and %d git objects without personal paths, user names, tokens, keys, e-mail addresses other "
               "than GitHub noreply or the names of private code; %s; remotes: %s" % (nfiles, nobj, "any author accepted" if any_author else
-                                                                                   "every commit by " + IDENTITY + ", no tag", ", ".join(remotes) or "none"))
+                                                                                   "every commit by %s, %d release tags and no other" % (IDENTITY, len(tags)),
+                                                                                   ", ".join(remotes) or "none"))
 
 
 # ---------------------------------------------------------------- deps.lock
