@@ -147,6 +147,7 @@ typedef struct anet_conn {
 int anet_conn_init(anet_conn *c, anet_sock *s); /* takes the socket */
 int anet_conn_tls(anet_conn *c, anet_tls_ctx *x, const char *host, int alpn, uint64_t deadline);
 int anet_conn_fill(anet_conn *c, uint64_t deadline); /* more bytes into rb: ANET_OK, ANET_CLOSED, error */
+int anet_conn_fill_ex(anet_conn *c, uint64_t deadline, int wait); /* wait 0: only what is there, else ANET_WANT_READ */
 int anet_conn_read(anet_conn *c, void *buf, size_t cap, size_t *n, uint64_t deadline);
 int anet_conn_write(anet_conn *c, const void *d, size_t n, uint64_t deadline);
 int anet_conn_flush(anet_conn *c, uint64_t deadline); /* TLS records waiting */

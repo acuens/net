@@ -107,10 +107,13 @@ server asked, with our id and our question; a truncated answer is asked again ov
 
 The client keeps a pool of idle connections keyed by scheme, host, port and proxy. Over TLS ALPN
 chooses h2 or http/1.1; over plain TCP HTTP/1.1, or h2c with prior knowledge when asked. An HTTP/2
-connection carries many requests at once (`anet_client_do_many`); flow control grants windows as
-bodies are consumed. Bodies are decoded (gzip, deflate) as they arrive, counted against the body
-limit after decoding, and given to `on_body` or collected. Redirects follow RFC 9110: 301/302/303 turn
-POST into GET, 307/308 keep the method and body; credentials are dropped when the origin changes.
+connection carries many requests at once (`anet_client_do_many`); flow control grants windows as bodies
+are consumed. A streamed request body goes out in pieces of about 64 KiB: between two of them what the
+server has sent is read without waiting, so an early answer or a reset stops the upload, and only a
+window that is shut makes the client wait. Bodies are decoded (gzip, deflate) as they arrive, counted
+against the body limit after decoding, and given to `on_body` or collected. Redirects follow RFC 9110:
+301/302/303 turn POST into GET, 307/308 keep the method and body; credentials are dropped when the
+origin changes.
 
 The server is one thread around an `anet_loop`: 16 accepts wait at once; each connection has one read
 and one write in flight and a timer. What arrives goes through TLS, HTTP/1.1 parsing (pipelining,

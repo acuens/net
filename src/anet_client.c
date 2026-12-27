@@ -326,9 +326,10 @@ static int h2_idle_check(pconn *p) {
     anet_conn *c = &p->c;
     anet_h2_set_ctx(p->h2, 0);
     while (c->rpos < c->rlen || anet_sock_readable_now(c->s)) {
-        int rc;
-        if (c->rpos == c->rlen && (rc = anet_conn_fill(c, anet_deadline(50))) != 0) return rc;
-        if ((rc = anet_h2_recv(p->h2, c->rb + c->rpos, c->rlen - c->rpos)) != 0) return rc;
+        int rc = ANET_OK;
+        if (c->rpos == c->rlen) rc = anet_conn_fill_ex(c, anet_deadline(50), 0);
+        if (rc == ANET_WANT_READ) break; /* a session ticket alone, or a part of a record */
+        if (rc || (rc = anet_h2_recv(p->h2, c->rb + c->rpos, c->rlen - c->rpos)) != 0) return rc;
         c->rpos = c->rlen;
     }
     return anet_h2_can_open(p->h2) ? ANET_OK : ANET_ERR_STATE;
@@ -655,6 +656,7 @@ static int h2_pump(pconn *p, rstate **rs, size_t n, uint64_t dl) {
     for (;;) {
         const uint8_t *d;
         size_t k, i, left = 0;
+        int more = 0; /* a body goes on at once: its window took all there was */
         for (i = 0; i < n && !rc; i++) { /* streamed bodies: more as the queue drains */
             rstate *s = rs[i];
             while (!s->done && !s->body_eof && anet_h2_queued(p->h2, s->stream) < 65536) {
@@ -662,12 +664,16 @@ static int h2_pump(pconn *p, rstate **rs, size_t n, uint64_t dl) {
                 size_t got = 0;
                 if (s->body_read(s->req->ctx, b, sizeof b, &got) != 0) {
                     s->err = ANET_ERR_IO, s->done = 1;
-                    rc = anet_h2_reset(p->h2, s->stream, 8); /* not reset: the stream stays open, the connection goes */
                     break;
                 }
                 s->body_eof = !got;
                 if ((rc = anet_h2_data(p->h2, s->stream, b, got, !got)) != 0) break;
             }
+            /* over before its body was sent (it could not be read, or the answer came early): the rest is called off,
+               else the stream stays open on a pooled connection. Not reset: the connection goes */
+            if (!rc && s->done && s->h2 && (!s->body_eof || anet_h2_queued(p->h2, s->stream)) &&
+                (rc = anet_h2_reset(p->h2, s->stream, 8)) == ANET_ERR_STATE)
+                rc = ANET_OK; /* gone already */
             left += !s->done;
         }
         if (!rc && (rc = anet_h2_out(p->h2, &d, &k)) == 0 && k) { /* a block not queued is never lost quietly */
@@ -675,12 +681,15 @@ static int h2_pump(pconn *p, rstate **rs, size_t n, uint64_t dl) {
             if (!rc) anet_h2_out_commit(p->h2, k);
         }
         if (rc || !left) break;
-        if (cn->rpos == cn->rlen && (rc = anet_conn_fill(cn, dl)) != 0) {
-            if (rc == ANET_CLOSED) rc = ANET_ERR_H2;
-            break;
-        }
-        rc = anet_h2_recv(p->h2, cn->rb + cn->rpos, cn->rlen - cn->rpos);
-        cn->rpos = cn->rlen;
+        for (i = 0; i < n; i++) more |= !rs[i]->done && !rs[i]->body_eof && anet_h2_queued(p->h2, rs[i]->stream) < 65536;
+        do { /* the peer may have nothing to say before it has the whole body: while there is more of it, only what has
+                come is read (all of it: an early answer, a reset, a window), and nothing is waited for */
+            if (cn->rpos == cn->rlen && (rc = anet_conn_fill_ex(cn, dl, !more)) != 0) break;
+            rc = anet_h2_recv(p->h2, cn->rb + cn->rpos, cn->rlen - cn->rpos);
+            cn->rpos = cn->rlen;
+        } while (!rc && more);
+        if (rc == ANET_WANT_READ) rc = ANET_OK;
+        if (rc == ANET_CLOSED) rc = ANET_ERR_H2;
         if (rc) break;
     }
     anet_h2_set_ctx(p->h2, 0);

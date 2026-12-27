@@ -848,7 +848,8 @@ static void h2_ready(sconn *c) {
             if (r->whole) old = r; /* the newest is first */
         if (!old) return;
         sreq_find(c, old->id, 1);
-        h2_dispatch(c, old);
+        if (!spent(c->srv)) h2_dispatch(c, old);
+        else if (anet_h2_reset(c->h2, old->id, 7)) c->dead = 1; /* REFUSED_STREAM: never looked at, to be asked elsewhere */
         sreq_free(old);
         if (anet_h2_broken(c->h2)) c->closing = c->fault = 1; /* no memory for a header block */
         else if (spent(c->srv)) anet_h2_goaway(c->h2, 0);
@@ -1165,6 +1166,7 @@ int anet_server_run(anet_server *s, int timeout_ms) {
             for (i = 0; i < s->naccepts; i++) anet_loop_cancel(s->loop, s->accepts[i]);
             for (c = s->conns; c; c = c->next) {
                 if (c->mode == M_H1) c->closing = 1, c->fault |= c->in.n || c->writing;
+                if (c->mode == M_H2) anet_h2_goaway(c->h2, 0);
                 if (c->mode != M_WS) pump(c);
             }
         }

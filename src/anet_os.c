@@ -1365,11 +1365,11 @@ struct anet_file {
     HANDLE h;
 };
 
-static WCHAR *wide(const char *s) {
+static WCHAR *wide(const char *s, int *rc) { /* NULL: *rc says why */
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0);
     WCHAR *w;
-    if (n <= 0 || n > FILE_MAX_PATH) return 0;
-    if (!(w = (WCHAR *)anet_alloc((size_t)n * sizeof *w))) return 0;
+    *rc = n <= 0 || n > FILE_MAX_PATH ? ANET_ERR_ARG : ANET_ERR_NOMEM;
+    if (*rc == ANET_ERR_ARG || !(w = (WCHAR *)anet_alloc((size_t)n * sizeof *w))) return 0;
     MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n);
     return w;
 }
@@ -1404,6 +1404,7 @@ int anet_file_open(anet_file **out, const char *root, const char *rel, uint64_t 
     DWORD rn, fn;
     BY_HANDLE_FILE_INFORMATION fi;
     anet_file *f;
+    int rc;
     *out = 0;
     if (!rl || rl + ll + 2 > FILE_MAX_PATH) return ANET_ERR_LIMIT;
     for (i = 0; i < ll; i++)
@@ -1418,21 +1419,22 @@ int anet_file_open(anet_file **out, const char *root, const char *rel, uint64_t 
     full[rl] = '\\';
     for (i = 0; i < ll; i++) full[rl + 1 + i] = rel[i] == '/' ? '\\' : rel[i];
     full[rl + 1 + ll] = 0;
-    if (!(w = wide(root))) {
+    if (!(w = wide(root, &rc))) {
         anet_free(full);
         anet_free(rp);
-        return ANET_ERR_ARG;
+        return rc;
     }
     hr = open_any(w);
     anet_free(w);
     rn = hr == INVALID_HANDLE_VALUE ? 0 : final_path(hr, rp, FILE_MAX_PATH);
     if (hr != INVALID_HANDLE_VALUE) CloseHandle(hr);
-    w = wide(full);
+    w = wide(full, &rc);
     anet_free(full);
     if (!rn || !w) {
+        rc = !w && rc == ANET_ERR_NOMEM ? rc : ANET_ERR_IO;
         anet_free(w);
         anet_free(rp);
-        return ANET_ERR_IO;
+        return rc;
     }
     h = open_any(w);
     anet_free(w);
@@ -1477,13 +1479,14 @@ void anet_file_close(anet_file *f) {
 }
 
 int anet_os_read_file(const char *path, size_t max, char **data, size_t *len) {
-    WCHAR *w = wide(path);
+    int rc;
+    WCHAR *w = wide(path, &rc);
     HANDLE h;
     LARGE_INTEGER sz;
     char *b;
     DWORD got = 0;
     *data = 0, *len = 0;
-    if (!w) return ANET_ERR_ARG;
+    if (!w) return rc;
     h = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     anet_free(w);
     if (h == INVALID_HANDLE_VALUE) return ANET_ERR_IO;

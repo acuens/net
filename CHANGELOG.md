@@ -14,6 +14,12 @@ Everything of 1.0.1 compiles and works as before; no function, type or default w
   behind it: no libuv, no liburing, no kernel header. `anet_tcp_open` makes a socket to connect in it.
 - **The server runs on it**: idle connections cost next to nothing. With 2,000 of them 1.0.1 answered
   about 60 times fewer requests a second than with none on Windows, about 6 times fewer on Linux.
+- **Fixed in the client** (all in 1.0.0 and 1.0.1):
+  - a request body given by `body_read` over HTTP/2, which is what `https://` mostly speaks, hung until the
+    timeout past 128 KiB, on a pooled connection from 64 KiB on. Please update when you use `body_read`;
+  - an HTTP/2 upload answered before it was whole (a 413, say) stayed open on the pooled connection: the rest
+    of it is called off now;
+  - a TLS session ticket that arrived on an idle HTTP/2 connection cost 50 ms and the connection.
 - **Fixed in the server** (all in 1.0.0 and 1.0.1):
   - a TLS client that disconnected without a close_notify was never let go: it kept its place in
     `max_conns` for good and one CPU core busy. Please update when you serve TLS;
@@ -24,7 +30,7 @@ Everything of 1.0.1 compiles and works as before; no function, type or default w
     for it: now its requests wait once more than `max_body` and 576 KiB of answers do;
   - a WebSocket whose message or answer found no memory was left open, half broken: it is closed;
   - with `max_requests` reached, idle HTTP/1.1 connections kept the server from ending until their idle
-    timeout, and requests past the limit could still be answered.
+    timeout, and requests past the limit could still be answered, on HTTP/2 connections, too.
 - `acuens-net serve --json` and `--bench` say which `loop_backend` they use; `--bench` measures timers,
   connections and throughput of the loop; `--selftest` covers it.
 - `anet_tcp_listen` on Windows honours a backlog above 200.

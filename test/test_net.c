@@ -4138,6 +4138,57 @@ static void test_server_edges(void) {
     CHECK(ends == 3, "the others were closed: %d", ends);
     for (i = 0; i < 4; i++) anet_tcp_close(c[i]);
     anet_server_free(s), s = 0;
+    /* max_requests and HTTP/2: one of three requests at once is answered, the others are refused; a second
+       connection with half a request hears GOAWAY, and the rest of that request changes nothing */
+    {
+        static const anet_header post[4] = {{":method", "POST"}, {":scheme", "http"}, {":authority", "x"}, {":path", "/7"}};
+        h2peer p, b;
+        uint32_t half = 0;
+        memset(&p, 0, sizeof p), memset(&b, 0, sizeof b);
+        o.max_requests = 1, o.handler = bulk, o.ctx = &p, o.http2 = 1;
+        CHECK(!anet_server_new(&p.s, &o) && !anet_server_addr(p.s, &a) && !anet_tcp_connect(&p.k, &a, 1000) && !anet_tcp_connect(&b.k, &a, 1000) &&
+                  !anet_h2_new(&p.c.h, 0, 0, hp_cb, &p.c) && !anet_h2_new(&b.c.h, 0, 0, hp_cb, &b.c), "an HTTP/2 server for one request");
+        b.s = p.s;
+        CHECK(anet_h2_request(b.c.h, post, 4, 0, &half) == ANET_OK && h2_say(&b) == ANET_OK, "half a request");
+        h2_turns(&b, 10);
+        for (i = 0; i < 3; i++) {
+            anet_header h[4];
+            uint32_t id;
+            req_headers(h, "/5");
+            anet_h2_request(p.c.h, h, 4, 1, &id);
+        }
+        h2_say(&p);
+        for (i = 0; i < 200 && !(p.c.goaways && b.c.goaways); i++) h2_turns(&p, 1), h2_hear(&p, 65536), h2_hear(&b, 65536);
+        CHECK(p.hits == 1 && p.c.ends == 1 && p.c.resets == 2 && p.c.last_code == 7 && p.c.goaways == 1, "3 requests, max_requests 1: %d answered, %d refused, %d GOAWAY", p.hits, p.c.resets, p.c.goaways);
+        CHECK(b.c.goaways == 1 && !b.c.resets, "the other connection: %d GOAWAY", b.c.goaways);
+        anet_h2_data(b.c.h, half, "abc", 3, 1), h2_say(&b);
+        for (k = ANET_OK, i = 0; i < 400 && k == ANET_OK; i++) k = anet_server_run(p.s, 5), h2_hear(&b, 65536);
+        CHECK(k == ANET_CLOSED && p.hits == 1 && anet_server_served(p.s) == 1 && b.c.resets == 1 && b.c.last_code == 7, "its request is refused and the server ends: %d, %d answered, code %u", k, p.hits,
+              (unsigned)b.c.last_code);
+        anet_h2_free(b.c.h), anet_tcp_close(b.k);
+        h2_shut(&p);
+    }
+    /* no memory anywhere on the way to a file: said so, never "no such file" */
+    {
+        char path[600];
+        path_of(path, sizeof path, "files");
+        MKDIR(path);
+        path_of(path, sizeof path, "files/nomem.txt");
+        put_file(path, "x", 1);
+        for (i = 0; i < 20; i++) {
+            anet_file *f = 0;
+            uint64_t size;
+            long before = injected;
+            int kind;
+            inject(i);
+            rc = anet_file_open(&f, work, "files/nomem.txt", &size, &kind);
+            inject(-1);
+            anet_file_close(f);
+            if (injected == before) break;
+            CHECK(rc == ANET_ERR_NOMEM, "allocation %d of a file's opening fails: %d", i, rc);
+        }
+        CHECK(i > 0 && rc == ANET_OK, "then it opens: %d after %d", rc, i);
+    }
     /* a max_body as large as size_t goes: no sum with it wraps */
     memset(&o, 0, sizeof o);
     o.handler = handler, o.max_body = o.max_header_bytes = (size_t)-1;
@@ -4360,6 +4411,452 @@ static void test_proxy_net(void) {
     anet_server_free(s);
 }
 
+/* a streamed request body: left bytes of big, in pieces as asked; the fail_on-th call fails */
+typedef struct up_src {
+    size_t left, sent;
+    int calls, fail_on;
+} up_src;
+
+static long up_fail_calls; /* allocations counted (since inject) when a read failed */
+
+static int up_read(void *ctx, void *buf, size_t cap, size_t *n) {
+    up_src *u = (up_src *)ctx;
+    if (++u->calls == u->fail_on) {
+        anet_mutex_lock(mu);
+        up_fail_calls = calls;
+        anet_mutex_unlock(mu);
+        return -1;
+    }
+    *n = u->left < cap ? u->left : cap;
+    memcpy(buf, big + u->sent, *n);
+    u->left -= *n, u->sent += *n;
+    return 0;
+}
+
+/* ---- request bodies read as they go up over HTTP/2, against a server of our making: it says nothing but its
+   SETTINGS until the body is whole, or it answers, resets or goes away in the middle, or holds its window shut;
+   over TLS a NewSessionTicket of its own follows everything it reads */
+
+enum { UP_WHOLE, UP_EARLY, UP_RESET, UP_AWAY, UP_STALL };
+
+typedef struct upsrv {
+    anet_sock *l;
+    anet_thread *t;
+    int tls, mode, stop; /* the ints below are shared: sget, sadd */
+    int conns, tickets, answered, resets, fed, fed_then, push; /* push: a ticket out of the blue */
+    size_t got;          /* of the upload */
+    uint32_t window;
+    uint32_t crc;
+    anet_h2 *h;
+#ifndef ANET_NO_TLS
+    uint8_t cert[2048], seed[32];
+    size_t ncert;
+#endif
+} upsrv;
+
+static int sget(const int *p) {
+    int v;
+    anet_mutex_lock(mu);
+    v = *p;
+    anet_mutex_unlock(mu);
+    return v;
+}
+
+static void sadd(int *p, int v) {
+    anet_mutex_lock(mu);
+    *p += v;
+    anet_mutex_unlock(mu);
+}
+
+#ifndef ANET_NO_TLS
+/* the server's side of a TLS 1.3 connection by hand (RFC 8446): X25519, TLS_AES_128_GCM_SHA256, Ed25519, ALPN h2.
+   acuens/tls never sends a ticket, and its connections do not give their keys away */
+typedef struct t13 {
+    anet_sock *k;
+    atls_aead rd, wr;
+    uint8_t riv[12], wiv[12], in[1 << 16];
+    uint64_t rn, wn;
+    size_t n, off;
+} t13;
+
+static void t13_keys(atls_aead *a, uint8_t iv[12], uint64_t *seq, const uint8_t secret[32]) {
+    uint8_t key[16];
+    atls_hkdf_expand_label(ATLS_SHA256, secret, "key", 0, 0, key, 16);
+    atls_hkdf_expand_label(ATLS_SHA256, secret, "iv", 0, 0, iv, 12);
+    atls_aead_init(a, ATLS_AES128_GCM, key, 16);
+    *seq = 0;
+}
+
+static void t13_nonce(uint8_t out[12], const uint8_t iv[12], uint64_t seq) {
+    int i;
+    memcpy(out, iv, 12);
+    for (i = 0; i < 8; i++) out[11 - i] ^= (uint8_t)(seq >> 8 * i);
+}
+
+static int t13_send(t13 *t, int type, const void *d, size_t n) {
+    static uint8_t r[5 + 16384 + 1 + 16];
+    const uint8_t *p = (const uint8_t *)d;
+    while (n) {
+        size_t k = ANET_MIN(n, (size_t)16384), w;
+        uint8_t nonce[12];
+        r[0] = 23, r[1] = r[2] = 3, r[3] = (uint8_t)((k + 17) >> 8), r[4] = (uint8_t)(k + 17);
+        memcpy(r + 5, p, k), r[5 + k] = (uint8_t)type;
+        t13_nonce(nonce, t->wiv, t->wn++);
+        atls_aead_seal(&t->wr, nonce, r, 5, r + 5, k + 1, r + 5, r + 6 + k);
+        if (anet_tcp_write(t->k, r, 22 + k, &w, 3000) != ANET_OK) return -1;
+        p += k, n -= k;
+    }
+    return 0;
+}
+
+/* the next record: its type and, in place, its text; 0 none within ms, -1 the end */
+static int t13_recv(t13 *t, uint8_t **p, size_t *n, int ms) {
+    for (;;) {
+        uint8_t *r = t->in + t->off;
+        size_t have = t->n - t->off, len = have >= 5 ? (size_t)r[3] << 8 | r[4] : 0, got;
+        uint8_t nonce[12];
+        int rc;
+        if (have >= 5 && have >= 5 + len) {
+            t->off += 5 + len;
+            *p = r + 5, *n = len;
+            if (r[0] == 20) continue; /* change_cipher_spec: for middleboxes */
+            if (r[0] != 23) return r[0];
+            if (len < 17) return -1;
+            t13_nonce(nonce, t->riv, t->rn++);
+            if (atls_aead_open(&t->rd, nonce, r, 5, r + 5, len - 16, r + 5 + len - 16, r + 5) != ATLS_OK) return -1;
+            for (*n = len - 16; *n && !(*p)[*n - 1]; --*n) {}
+            return *n ? (*p)[--*n] : -1;
+        }
+        memmove(t->in, r, have), t->n = have, t->off = 0;
+        rc = anet_tcp_read(t->k, t->in + have, sizeof t->in - have, &got, ms);
+        if (rc == ANET_ERR_TIMEOUT) return 0;
+        if (rc != ANET_OK) return -1;
+        t->n += got;
+    }
+}
+
+static int t13_accept(t13 *t, const upsrv *d) {
+    static const uint8_t zero[32];
+    uint8_t m[4096], priv[32], pub[32], peer[32], ss[32], h[32], hs[32], c_hs[32], s_hs[32], c_ap[32], s_ap[32], none[32], k[32], cv[130], *p;
+    atls_sha256_ctx th, x;
+    size_t n, i, o, sid, end;
+    int found = 0;
+    if (t13_recv(t, &p, &n, 3000) != 22 || n < 50 || p[0] != 1) return -1;
+    sid = p[38], i = 39 + sid;
+    if (i + 2 > n) return -1;
+    i += 2 + ((size_t)p[i] << 8 | p[i + 1]);
+    if (i + 1 > n) return -1;
+    i += 1 + (size_t)p[i] + 2;
+    while (!found && i + 4 <= n) { /* extensions: the X25519 key share */
+        size_t len = (size_t)p[i + 2] << 8 | p[i + 3], at = i + 6;
+        end = i + 4 + len;
+        if (end > n) return -1;
+        while (p[i] == 0 && p[i + 1] == 51 && !found && at + 4 <= end) {
+            size_t sl = (size_t)p[at + 2] << 8 | p[at + 3];
+            if (p[at] == 0 && p[at + 1] == 0x1d && sl == 32 && at + 36 <= end) memcpy(peer, p + at + 4, 32), found = 1;
+            at += 4 + sl;
+        }
+        i = end;
+    }
+    if (!found || atls_x25519_keygen(priv, pub) || atls_x25519(ss, priv, peer)) return -1;
+    atls_sha256_init(&th), atls_sha256_update(&th, p, n);
+    o = 9; /* the record's head and the message's */
+    m[o++] = 3, m[o++] = 3, anet_random(m + o, 32), o += 32;
+    m[o++] = (uint8_t)sid, memcpy(m + o, p + 39, sid), o += sid;
+    memcpy(m + o, "\x13\x01\x00\x00\x2e\x00\x2b\x00\x02\x03\x04\x00\x33\x00\x24\x00\x1d\x00\x20", 19), o += 19;
+    memcpy(m + o, pub, 32), o += 32;
+    m[0] = 22, m[1] = m[2] = 3, m[3] = (uint8_t)((o - 5) >> 8), m[4] = (uint8_t)(o - 5);
+    m[5] = 2, m[6] = 0, m[7] = (uint8_t)((o - 9) >> 8), m[8] = (uint8_t)(o - 9);
+    atls_sha256_update(&th, m + 5, o - 5);
+    if (anet_tcp_write(t->k, m, o, &n, 3000) != ANET_OK) return -1;
+    x = th, atls_sha256_final(&x, h);
+    atls_hkdf_extract(ATLS_SHA256, zero, 32, zero, 32, k); /* the early secret, without a PSK */
+    atls_sha256("", 0, none);
+    atls_hkdf_expand_label(ATLS_SHA256, k, "derived", none, 32, k, 32);
+    atls_hkdf_extract(ATLS_SHA256, k, 32, ss, 32, hs);
+    atls_hkdf_expand_label(ATLS_SHA256, hs, "c hs traffic", h, 32, c_hs, 32);
+    atls_hkdf_expand_label(ATLS_SHA256, hs, "s hs traffic", h, 32, s_hs, 32);
+    atls_hkdf_expand_label(ATLS_SHA256, hs, "derived", none, 32, k, 32);
+    atls_hkdf_extract(ATLS_SHA256, k, 32, zero, 32, hs); /* the master secret */
+    t13_keys(&t->rd, t->riv, &t->rn, c_hs), t13_keys(&t->wr, t->wiv, &t->wn, s_hs);
+    memcpy(m, "\x08\x00\x00\x0b\x00\x09\x00\x10\x00\x05\x00\x03\x02h2", 15), o = 15; /* EncryptedExtensions: ALPN h2 */
+    n = d->ncert;
+    m[o++] = 11, m[o++] = 0, m[o++] = (uint8_t)((n + 9) >> 8), m[o++] = (uint8_t)(n + 9), m[o++] = 0;
+    m[o++] = 0, m[o++] = (uint8_t)((n + 5) >> 8), m[o++] = (uint8_t)(n + 5);
+    m[o++] = 0, m[o++] = (uint8_t)(n >> 8), m[o++] = (uint8_t)n;
+    memcpy(m + o, d->cert, n), o += n, m[o++] = 0, m[o++] = 0;
+    atls_sha256_update(&th, m, o);
+    memset(cv, 32, 64), memcpy(cv + 64, "TLS 1.3, server CertificateVerify", 34);
+    x = th, atls_sha256_final(&x, cv + 98);
+    memcpy(m + o, "\x0f\x00\x00\x44\x08\x07\x00\x40", 8);
+    atls_ed25519_public(k, d->seed), atls_ed25519_sign(m + o + 8, cv, 130, d->seed, k);
+    atls_sha256_update(&th, m + o, 72), o += 72;
+    x = th, atls_sha256_final(&x, h);
+    atls_hkdf_expand_label(ATLS_SHA256, s_hs, "finished", 0, 0, k, 32);
+    memcpy(m + o, "\x14\x00\x00\x20", 4), atls_hmac(ATLS_SHA256, k, 32, h, 32, m + o + 4);
+    atls_sha256_update(&th, m + o, 36), o += 36;
+    if (t13_send(t, 22, m, o)) return -1;
+    x = th, atls_sha256_final(&x, h);
+    atls_hkdf_expand_label(ATLS_SHA256, hs, "c ap traffic", h, 32, c_ap, 32);
+    atls_hkdf_expand_label(ATLS_SHA256, hs, "s ap traffic", h, 32, s_ap, 32);
+    atls_hkdf_expand_label(ATLS_SHA256, c_hs, "finished", 0, 0, k, 32);
+    atls_hmac(ATLS_SHA256, k, 32, h, 32, h);
+    if (t13_recv(t, &p, &n, 3000) != 22 || n != 36 || p[0] != 20 || memcmp(p + 4, h, 32)) return -1;
+    t13_keys(&t->rd, t->riv, &t->rn, c_ap), t13_keys(&t->wr, t->wiv, &t->wn, s_ap);
+    return 0;
+}
+
+static int t13_ticket(t13 *t) { /* NewSessionTicket: an hour, a nonce of 1, 16 bytes of ticket, no extension */
+    uint8_t m[34] = {4, 0, 0, 30, 0, 0, 14, 16, 1, 2, 3, 4, 1, 7, 0, 16};
+    anet_random(m + 16, 16);
+    return t13_send(t, 22, m, sizeof m);
+}
+#endif
+
+static int up_ev(void *ctx, const anet_h2_event *ev) {
+    static const anet_header ok[1] = {{":status", "200"}}, late[1] = {{":status", "413"}};
+    upsrv *d = (upsrv *)ctx;
+    uint32_t id = ev->stream;
+    char text[40];
+    if (ev->type == ANET_H2_RESET) sadd(&d->resets, 1);
+    if (ev->type != ANET_H2_DATA && ev->type != ANET_H2_HEADERS) return 0;
+    if (ev->type == ANET_H2_HEADERS) d->got = 0, d->crc = 0;
+    d->got += ev->len, d->crc = anet_crc32(d->crc, ev->data, ev->len);
+    if (ev->end_stream) {
+        snprintf(text, sizeof text, "%lu %08x", (unsigned long)d->got, (unsigned)d->crc);
+        anet_h2_response(d->h, id, ok, 1, 0);
+        anet_h2_data(d->h, id, text, strlen(text), 1);
+    } else if (d->got >= (d->mode == UP_STALL ? 1 : 50000) && !sget(&d->answered)) {
+        if (d->mode == UP_EARLY) anet_h2_response(d->h, id, late, 1, 1); /* and no RST_STREAM: the client's turn */
+        else if (d->mode == UP_RESET) anet_h2_reset(d->h, id, 11);
+        else if (d->mode == UP_STALL) { /* what would open the window again waits */
+            anet_sleep_ms(300);
+            sadd(&d->fed_then, sget(&d->fed));
+        }
+        sadd(&d->answered, 1);
+    }
+    return 0;
+}
+
+static void upsrv_main(void *arg) {
+    static const uint8_t away[17] = {0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; /* GOAWAY: no stream was looked at */
+    static uint8_t b[1 << 16];
+    upsrv *d = (upsrv *)arg;
+    while (!sget(&d->stop)) {
+        anet_h2_settings st;
+        anet_sock *k = 0;
+        int rc = ANET_OK;
+#ifndef ANET_NO_TLS
+        static t13 t;
+#endif
+        if (anet_tcp_accept(d->l, &k, 0, 20) != ANET_OK) continue;
+        sadd(&d->conns, 1);
+        memset(&st, 0, sizeof st);
+        st.initial_window_size = d->window;
+#ifndef ANET_NO_TLS
+        memset(&t, 0, sizeof t), t.k = k;
+        if (d->tls && t13_accept(&t, d)) rc = ANET_ERR_TLS, printf("FAIL the handshake by hand\n");
+#endif
+        if (anet_h2_new(&d->h, 1, &st, up_ev, d)) rc = ANET_ERR_NOMEM;
+        while (!rc && !sget(&d->stop)) {
+            const uint8_t *o;
+            uint8_t *in = b;
+            size_t n, w;
+            if ((rc = anet_h2_out(d->h, &o, &n)) != 0) break;
+#ifndef ANET_NO_TLS
+            if (d->tls && sget(&d->push)) rc = t13_ticket(&t), sadd(&d->push, -1);
+            if (rc) break;
+            if (d->tls) rc = t13_send(&t, 23, o, n);
+            else
+#endif
+                rc = anet_tcp_write(k, o, n, &w, 3000);
+            anet_h2_out_commit(d->h, n);
+            if (rc) break;
+#ifndef ANET_NO_TLS
+            if (d->tls) {
+                int type = t13_recv(&t, &in, &n, 20);
+                if (type != 23) {
+                    rc = type ? ANET_ERR_TLS : ANET_OK; /* close_notify, or nothing yet */
+                    continue;
+                }
+            } else
+#endif
+            {
+                rc = anet_tcp_read(k, b, sizeof b, &n, 20);
+                if (rc == ANET_ERR_TIMEOUT) {
+                    rc = ANET_OK;
+                    continue;
+                }
+            }
+            if (!rc) rc = anet_h2_recv(d->h, in, n);
+#ifndef ANET_NO_TLS
+            if (!rc && d->tls) rc = t13_ticket(&t), sadd(&d->tickets, 1);
+#endif
+            if (!rc && d->mode == UP_AWAY && sget(&d->answered) == 1) {
+                sadd(&d->answered, 1); /* once: the next connection is served */
+                anet_h2_out(d->h, &o, &n), anet_h2_out_commit(d->h, n);
+#ifndef ANET_NO_TLS
+                if (d->tls) rc = t13_send(&t, 23, away, sizeof away);
+                else
+#endif
+                    rc = anet_tcp_write(k, away, sizeof away, &w, 3000);
+            }
+        }
+        anet_h2_free(d->h), d->h = 0;
+        anet_tcp_close(k);
+    }
+}
+
+/* the body: big over and over. Past every 64 KiB it waits until the server sent what the client is to come across */
+typedef struct flow {
+    upsrv *d;
+    size_t left, sent;
+    uint32_t crc;
+    int seen;
+} flow;
+
+static int flow_read(void *ctx, void *buf, size_t cap, size_t *n) {
+    flow *f = (flow *)ctx;
+    upsrv *d = f->d;
+    size_t at = f->sent % sizeof big;
+    uint64_t dl = anet_deadline(2000);
+    if (f->sent && f->sent % 65536 == 0) {
+        while (d->tls && sget(&d->tickets) <= f->seen && anet_left(dl)) anet_sleep_ms(1);
+        while (d->mode != UP_WHOLE && d->mode != UP_STALL && !sget(&d->answered) && anet_left(dl)) anet_sleep_ms(1);
+        f->seen = sget(&d->tickets);
+    }
+    *n = ANET_MIN(ANET_MIN(cap, f->left), sizeof big - at);
+    memcpy(buf, big + at, *n);
+    f->crc = anet_crc32(f->crc, buf, *n);
+    f->left -= *n, f->sent += *n;
+    sadd(&d->fed, (int)*n);
+    return 0;
+}
+
+static void upload_to(int tls, int mode, int streamed) {
+    static const char *const names[] = {"whole", "answered early", "reset", "gone away", "a window shut for a while"};
+    const size_t size = mode == UP_WHOLE || mode == UP_STALL ? 307200 + 11 : (size_t)1 << 30;
+    upsrv d;
+    anet_addr a;
+    anet_client *c = 0;
+    anet_client_opts co;
+    anet_req q;
+    anet_resp r;
+    char url[80], want[40];
+    char *cert = 0, *key = 0;
+    int rc, v;
+    memset(&d, 0, sizeof d), memset(&co, 0, sizeof co);
+    d.tls = tls, d.mode = mode, d.window = mode == UP_STALL || !streamed ? 65535 : 1u << 20;
+#ifndef ANET_NO_TLS
+    if (tls) {
+        uint8_t *der = 0;
+        char label[40];
+        size_t pos = 0, n = 0, cl = 0, kl = 0;
+        rc = anet_tls_ephemeral(&cert, &cl, &key, &kl);
+        if (!rc && !(rc = atls_pem_next(cert, cl, &pos, label, sizeof label, &der, &n)) && n <= sizeof d.cert) memcpy(d.cert, der, d.ncert = n);
+        atls_free(der), der = 0, pos = 0;
+        if (!rc && !(rc = atls_pem_next(key, kl, &pos, label, sizeof label, &der, &n)) && n == 48) memcpy(d.seed, der + 16, 32);
+        atls_free(der);
+        CHECK(!rc && d.ncert, "a certificate");
+        co.tls.ca_pem = cert, co.tls.ca_len = cl, co.tls.no_system_roots = 1;
+    }
+#endif
+    anet_addr_parse(&a, "127.0.0.1:0", 0);
+    if (anet_tcp_listen(&d.l, &a, 8) || anet_sock_local(d.l, &a) || anet_thread_start(&d.t, upsrv_main, &d) || anet_client_new(&c, &co)) {
+        CHECK(0, "a server for uploads");
+        return;
+    }
+    snprintf(url, sizeof url, "http%s://127.0.0.1:%u/up", tls ? "s" : "", (unsigned)a.port);
+    for (v = 0; v < 2; v++) { /* on a new connection, then on the one in the pool */
+        int conns = sget(&d.conns), resets;
+        uint64_t t0 = anet_now_ms();
+        flow f;
+        memset(&f, 0, sizeof f), memset(&q, 0, sizeof q), memset(&r, 0, sizeof r);
+        f.d = &d, f.left = size;
+        anet_mutex_lock(mu);
+        d.answered = d.fed = d.fed_then = d.resets = 0;
+        f.seen = d.tickets;
+        anet_mutex_unlock(mu);
+        q.url = url, q.method = "POST", q.http_version = 2, q.timeout_ms = 5000;
+        if (streamed) q.body_read = flow_read, q.ctx = &f, q.body_size = v ? (int64_t)size : -1;
+        else q.body = big, q.body_len = sizeof big;
+        rc = anet_client_do(c, &q, &r);
+        if (mode == UP_WHOLE || mode == UP_STALL) {
+            snprintf(want, sizeof want, "%lu %08x", (unsigned long)size, (unsigned)f.crc);
+            CHECK(rc == ANET_OK && r.status == 200 && f.sent == size && r.body_len == strlen(want) && !memcmp(r.body, want, r.body_len),
+                  "an upload over h2%s, %s (%d): %d (%s), %u of %u bytes read, %d tickets", tls ? "" : "c", names[mode], v, rc, anet_strerror(rc),
+                  (unsigned)f.sent, (unsigned)size, sget(&d.tickets));
+            if (mode == UP_STALL) CHECK(sget(&d.fed_then) >= 65535 && sget(&d.fed_then) <= 65535 + 65535 + 16384, "no more is read than the window and one piece hold: %d", sget(&d.fed_then));
+        } else {
+            CHECK(mode == UP_EARLY ? rc == ANET_OK && r.status == 413 : rc == ANET_ERR_H2, "an upload over h2%s, %s (%d, %d): %d, status %d", tls ? "" : "c", names[mode], v,
+                  streamed, rc, r.status);
+            CHECK(f.sent <= 4 * 65536, "seen at once: %u bytes read", (unsigned)f.sent);
+        }
+        CHECK(anet_now_ms() - t0 < 4000, "without waiting: %u ms", (unsigned)(anet_now_ms() - t0));
+        CHECK(sget(&d.conns) == conns + (v == 0 || mode == UP_AWAY), "%s connection", v ? "the same" : "a new");
+        anet_resp_free(&r);
+        /* a request after it: on the same connection unless that went away, whatever ticket came meanwhile, and the
+           upload is no longer open on it */
+        if (tls && mode != UP_AWAY) {
+            sadd(&d.push, 1);
+            for (t0 = anet_deadline(2000); sget(&d.push) && anet_left(t0);) anet_sleep_ms(1);
+            anet_sleep_ms(5);
+        }
+        q.method = "GET", q.body_read = 0, q.body = 0, q.body_len = 0;
+        rc = anet_client_do(c, &q, &r), resets = sget(&d.resets);
+        CHECK(rc == ANET_OK && r.status == 200 && r.reused == (mode != UP_AWAY) && r.body_len == 10, "and a GET: %d, reused %d", rc, r.reused);
+        CHECK(resets == (mode == UP_EARLY || mode == UP_RESET), "%s: %d streams reset", names[mode], resets);
+        anet_resp_free(&r);
+        if (mode == UP_AWAY) break;
+    }
+    anet_client_free(c);
+    sadd(&d.stop, 1);
+    anet_thread_join(d.t);
+    anet_tcp_close(d.l);
+    if (tls) CHECK(sget(&d.tickets) > 4, "tickets were sent: %d", sget(&d.tickets));
+    anet_free(cert), anet_free(key);
+}
+
+static void test_uploads(int tls) {
+    static const size_t sizes[3] = {65536, 307200, 1000000};
+    const char *cert = 0, *key = 0;
+    anet_server *s;
+    anet_client_opts co;
+    int mode, v;
+    memset(&co, 0, sizeof co);
+#ifndef ANET_NO_TLS
+    if (tls) cert = P.leaf, key = P.key, co.tls.ca_pem = P.root, co.tls.ca_len = strlen(P.root), co.tls.no_system_roots = 1;
+#endif
+    if ((s = start_server(1, cert, key, 0)) != 0) { /* anet_server answers when the body is whole */
+        for (v = 0; v < 6; v++) { /* each size on a new connection and on the one in the pool */
+            static anet_client *c;
+            size_t size = sizes[v / 2];
+            char url[80], want[40];
+            anet_req q;
+            anet_resp r;
+            up_src u;
+            int rc;
+            if (v % 2 == 0) anet_client_free(c), c = 0, anet_client_new(&c, &co);
+            memset(&q, 0, sizeof q), memset(&u, 0, sizeof u);
+            u.left = size;
+            snprintf(url, sizeof url, "http%s://localhost:%u/echo", tls ? "s" : "", port_of(s)), snprintf(want, sizeof want, "POST %lu", (unsigned long)size);
+            q.url = url, q.body_read = up_read, q.ctx = &u, q.body_size = v % 2 ? -1 : (int64_t)size, q.http_version = tls ? 0 : 2, q.timeout_ms = 5000;
+            rc = anet_client_do(c, &q, &r);
+            CHECK(rc == ANET_OK && r.status == 200 && r.http_version == 20 && r.reused == v % 2 && r.body_len == strlen(want) && !memcmp(r.body, want, r.body_len) &&
+                      HS.body_crc == anet_crc32(0, big, size),
+                  "a body of %u bytes read as it goes up, h2%s, %s connection: %d (%s), %u read", (unsigned)size, tls ? "" : "c", v % 2 ? "a pooled" : "a new", rc,
+                  anet_strerror(rc), (unsigned)u.sent);
+            if (!rc) anet_resp_free(&r);
+            if (v == 5) anet_client_free(c), c = 0;
+        }
+        anet_server_free(s);
+    } else {
+        CHECK(0, "a server for uploads");
+    }
+    for (mode = UP_WHOLE; mode <= UP_STALL; mode++) upload_to(tls, mode, 1);
+    upload_to(tls, UP_EARLY, 0); /* a body in memory, too */
+}
+
 #ifndef ANET_NO_TLS
 /* a TLS server of one connection that answers with a body to the close, with close_notify or without */
 typedef struct tlsd {
@@ -4534,6 +5031,7 @@ static void test_tls_net(void) {
         anet_server_free(one);
     }
     anet_server_free(s), anet_server_free(ex);
+    test_uploads(1);
     test_ws_net(1);
 }
 #endif
@@ -4796,28 +5294,6 @@ static void h2raw_main(void *arg) {
         }
         anet_tcp_close(c);
     }
-}
-
-/* a streamed request body: left bytes of big, in pieces as asked; the fail_on-th call fails */
-typedef struct up_src {
-    size_t left, sent;
-    int calls, fail_on;
-} up_src;
-
-static long up_fail_calls; /* allocations counted (since inject) when a read failed */
-
-static int up_read(void *ctx, void *buf, size_t cap, size_t *n) {
-    up_src *u = (up_src *)ctx;
-    if (++u->calls == u->fail_on) {
-        anet_mutex_lock(mu);
-        up_fail_calls = calls;
-        anet_mutex_unlock(mu);
-        return -1;
-    }
-    *n = u->left < cap ? u->left : cap;
-    memcpy(buf, big + u->sent, *n);
-    u->left -= *n, u->sent += *n;
-    return 0;
 }
 
 /* a POST over h2c (one at a time, as a batch of one, or a streamed body whose reading fails), then a GET
@@ -5266,6 +5742,7 @@ static void test_server(void) {
     if (getenv("LEAKDBG")) printf("after test_server_h2: %ld live\n", live());
     test_ws_nomem();
     test_server_edges();
+    test_uploads(0);
     test_pipeline();
     if (getenv("LEAKDBG")) printf("after test_pipeline: %ld live\n", live());
 }
@@ -5326,6 +5803,9 @@ int main(int argc, char **argv) {
     if (loop_only || server_only) {
         if (loop_only) test_loop(quick ? 10 : 100);
         else test_server();
+#ifndef ANET_NO_TLS
+        if (server_only) pki_make(), test_uploads(1);
+#endif
         anet_set_allocator(0, 0, 0);
         CHECK(n_alloc == n_free, "leaked %ld blocks", n_alloc - n_free);
         printf("the %s (%s): %d checks, %d failures\n", loop_only ? "event loop" : "server", loop_name ? loop_name : "its own choice", checks, fails);

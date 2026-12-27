@@ -21,11 +21,11 @@ int anet_conn_init(anet_conn *c, anet_sock *s) {
 
 static int left_or_timeout(uint64_t dl) { return anet_left(dl); }
 
-static int sock_read(anet_conn *c, void *buf, size_t cap, size_t *n, uint64_t dl) {
+static int sock_read(anet_conn *c, void *buf, size_t cap, size_t *n, uint64_t dl, int wait) {
     int ms = left_or_timeout(dl), rc;
     if (!ms) return ANET_ERR_TIMEOUT;
-    rc = anet_sock_read(c->s, buf, cap, n, ms);
-    return rc == ANET_WANT_READ ? ANET_ERR_TIMEOUT : rc;
+    rc = anet_sock_read(c->s, buf, cap, n, wait ? ms : 0);
+    return rc == ANET_WANT_READ && wait ? ANET_ERR_TIMEOUT : rc;
 }
 
 static int sock_write(anet_conn *c, const void *d, size_t n, uint64_t dl) {
@@ -50,13 +50,13 @@ static int tls_out(anet_conn *c, uint64_t dl) {
     }
 }
 
-static int tls_in(anet_conn *c, uint64_t dl) {
+static int tls_in(anet_conn *c, uint64_t dl, int wait) {
     uint8_t *p;
     size_t cap, n;
     int rc = anet_tls_in_buf(c->tls, &p, &cap);
     if (rc < 0) return rc;
     if (!cap) return ANET_ERR_TLS;
-    if ((rc = sock_read(c, p, cap, &n, dl)) != ANET_OK) return rc;
+    if ((rc = sock_read(c, p, cap, &n, dl, wait)) != ANET_OK) return rc;
     return anet_tls_in_commit(c->tls, n);
 }
 #endif
@@ -73,7 +73,7 @@ int anet_conn_tls(anet_conn *c, anet_tls_ctx *x, const char *host, int alpn, uin
         if (rc == ANET_OK) break;
         if (rc == ANET_WANT_WRITE) rc = tls_out(c, deadline);
         else if (rc == ANET_WANT_READ) {
-            if ((rc = tls_out(c, deadline)) == 0) rc = tls_in(c, deadline);
+            if ((rc = tls_out(c, deadline)) == 0) rc = tls_in(c, deadline, 1);
             if (rc == ANET_CLOSED) rc = ANET_ERR_TLS;
         }
         if (rc < 0) {
@@ -109,7 +109,9 @@ static int room(anet_conn *c, size_t want) {
     return ANET_OK;
 }
 
-int anet_conn_fill(anet_conn *c, uint64_t deadline) {
+/* TLS records without data (a session ticket, a KeyUpdate) are taken in and more is read: without wait that
+   ends in ANET_WANT_READ as soon as the socket is empty, whatever came before */
+int anet_conn_fill_ex(anet_conn *c, uint64_t deadline, int wait) {
     size_t n = 0;
     int rc;
     if (c->eof) return ANET_CLOSED;
@@ -126,7 +128,7 @@ int anet_conn_fill(anet_conn *c, uint64_t deadline) {
             }
             if (rc != ANET_WANT_READ) return rc;
             if ((rc = tls_out(c, deadline)) != 0) return rc; /* a KeyUpdate answer, a ticket ack */
-            if ((rc = tls_in(c, deadline)) != 0) {
+            if ((rc = tls_in(c, deadline, wait)) != 0) {
                 if (rc == ANET_CLOSED) c->eof = 1, rc = ANET_ERR_TLS; /* TCP closed without close_notify: truncated (RFC 8446 6.1) */
                 return rc;
             }
@@ -135,12 +137,14 @@ int anet_conn_fill(anet_conn *c, uint64_t deadline) {
         return ANET_OK;
     }
 #endif
-    rc = sock_read(c, c->rb + c->rlen, c->rcap - c->rlen, &n, deadline);
+    rc = sock_read(c, c->rb + c->rlen, c->rcap - c->rlen, &n, deadline, wait);
     if (rc == ANET_CLOSED) c->eof = 1;
     if (rc) return rc;
     c->rlen += n;
     return ANET_OK;
 }
+
+int anet_conn_fill(anet_conn *c, uint64_t deadline) { return anet_conn_fill_ex(c, deadline, 1); }
 
 int anet_conn_read(anet_conn *c, void *buf, size_t cap, size_t *n, uint64_t deadline) {
     int rc;
