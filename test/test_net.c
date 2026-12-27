@@ -2763,7 +2763,7 @@ static void test_loop_cancel(void) {
     static lrec r[64], w;
     anet_loop *l = loop_new();
     anet_loop_handle h[2], lh, c[8];
-    anet_loop_op op[64], one;
+    anet_loop_op op[64], one = 0;
     anet_sock *s = 0;
     anet_addr a;
     lrec ac, x;
@@ -2882,7 +2882,7 @@ static void test_loop_callbacks(void) {
     anet_loop_op op, op2;
     lrec r, r2;
     char b[16];
-    int mode, i, ok;
+    int mode, i, ok = 0;
     for (mode = 0; mode < 5; mode++) {
         anet_loop *l = loop_new();
         if (!l) return;
@@ -5107,7 +5107,7 @@ static int s_hpack(void) {
     uint8_t b[256];
     char store[512];
     anet_header got[4];
-    size_t len, c;
+    size_t len = 0, c;
     int rc = anet_hpack_new(&e, 256);
     if (!rc) rc = anet_hpack_new(&d, 256);
     if (!rc) rc = anet_hpack_encode(e, h, 3, 1, b, sizeof b, &len);
